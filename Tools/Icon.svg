@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+ <linearGradient id="tile" x1="0" y1="0" x2=".85" y2="1"><stop stop-color="#53e0cd"/><stop offset=".46" stop-color="#089997"/><stop offset="1" stop-color="#074764"/></linearGradient>
+ <linearGradient id="rim" x2=".25" y2="1"><stop stop-color="#ecfffd" stop-opacity=".75"/><stop offset=".66" stop-color="#99ffff" stop-opacity=".1"/><stop offset="1" stop-color="#20425d" stop-opacity=".7"/></linearGradient>
+ <linearGradient id="fold" x1="0" y1=".1" x2="1" y2=".66"><stop stop-color="#62c9cf"/><stop offset=".48" stop-color="#e4ffff"/><stop offset="1" stop-color="#85dcd9"/></linearGradient>
+ <linearGradient id="paper" x2=".8" y2="1"><stop stop-color="#fff"/><stop offset=".58" stop-color="#f7fffe"/><stop offset="1" stop-color="#b1e8e8"/></linearGradient>
+ <filter id="shadow" x="-.3" y="-.3" width="1.6" height="1.6"><feDropShadow dx="0" dy="18" stdDeviation="18" flood-opacity=".22" flood-color="#022835"/></filter>
+ <path id="tilepath" d="M512 100C671 100 772 85 849 162C928 241 924 318 924 512S928 783 849 862C772 939 671 924 512 924S252 939 175 862C96 783 100 706 100 512S96 241 175 162C252 85 353 100 512 100Z"/>
+ <clipPath id="clip"><use href="#tilepath"/></clipPath>
+</defs>
+<use href="#tilepath" filter="url(#shadow)" fill="url(#tile)"/>
+<g clip-path="url(#clip)">
+ <path d="M-50 380Q217 693 594 402T1152 355V1024H0Z" fill="#00657c" opacity=".25"/>
+ <path d="M-100 513Q405 904 1112 317V1024H0Z" fill="#0d4562" opacity=".26"/>
+ <path d="M-50 861Q577 442 1100 761V1124H-50Z" fill="#3ee2cd" opacity=".29"/>
+ <path d="M-50 861Q577 442 1100 761" fill="none" stroke="#dcffff" stroke-width="3" opacity=".25"/>
+</g>
+<use href="#tilepath" fill="none" stroke="url(#rim)" stroke-width="9"/>
+<g filter="url(#shadow)">
+ <path d="M244 737V326Q244 273 289 291L408 345 512 549 615 345 734 291Q780 273 780 326V737Q780 756 758 747L616 679 512 742 407 679 266 747Q244 756 244 737" fill="#ddffff"/>
+ <path d="M406 345L512 547 618 345V679L512 742 406 679Z" fill="url(#fold)"/>
+ <path d="M244 737V326Q244 273 289 291L408 345V679L266 747Q244 756 244 737" fill="url(#paper)"/>
+ <path d="M616 345L734 291Q780 273 780 326V737Q780 756 758 747L616 679Z" fill="url(#paper)"/>
+ <path d="M512 547L616 345V679L512 742Z" fill="#056482" opacity=".24"/>
+ <path d="M408 345L512 547 616 345M512 547V742" fill="none" stroke="white" stroke-width="5" opacity=".63"/>
+</g>
+</svg>

@@ -1,0 +1,242 @@
+import AppKit
+import UniformTypeIdentifiers
+
+private typealias ID = NSToolbarItem.Identifier
+private let ids = [
+    "outline", "heading", "bold", "italic", "strike", "code", "list", "link", "photo", "layout", "theme", "export",
+].map { ID($0) }
+extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [ids[0], .flexibleSpace] + Array(ids[1...8]) + [.flexibleSpace, ids[9], .space, ids[10], ids[11]]
+    }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+    func toolbar(
+        _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        if id == ids[9] {
+            let labels = ["仅编辑", "双栏", "仅预览"]
+            let group = NSToolbarItemGroup(
+                itemIdentifier: id,
+                images: zip(
+                    ["rectangle.lefthalf.filled", "rectangle.split.2x1", "rectangle.righthalf.filled"], labels
+                ).map { symbol($0, $1) }, selectionMode: .selectOne, labels: labels, target: self,
+                action: #selector(viewChanged))
+            group.label = "视图"
+            group.selectedIndex = mode
+            for (i, item) in group.subitems.enumerated() { item.toolTip = labels[i] + "  ⌘\(i+1)" }
+            group.controlRepresentation = .expanded
+            modeControl = group
+            return group
+        }
+        let actions: [(String, String, Selector, Int)] = [
+            ("sidebar.left", "文稿大纲  ⌥⌘O", #selector(toggleOutline), 0),
+            ("textformat.size", "标题与段落", #selector(headingMenu), 0),
+            ("bold", "粗体  ⌘B", #selector(format), 10),
+            ("italic", "斜体  ⌘I", #selector(format), 11),
+            ("strikethrough", "删除线  ⇧⌘X", #selector(format), 12),
+            ("chevron.left.forwardslash.chevron.right", "行内代码  ⌘E", #selector(format), 13),
+            ("list.bullet", "列表与引用", #selector(listMenu), 0),
+            ("link", "插入链接  ⌘K", #selector(format), 14),
+            ("photo", "插入图片", #selector(insertPhoto), 0),
+            ("", "", #selector(toggleOutline), 0),
+            ("paintpalette", "外观与排版", #selector(themeMenu), 0),
+            ("square.and.arrow.up", "导出与打印", #selector(outputMenu), 0),
+        ]
+        guard let index = ids.firstIndex(of: id) else { return nil }
+        let (name, label, action, tag) = actions[index]
+        let item = NSToolbarItem(itemIdentifier: id)
+        if index == 1 {
+            let image = NSImage(size: NSSize(width: 20, height: 18), flipped: false) { _ in
+                let title = NSAttributedString(
+                    string: "H",
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: NSColor.black,
+                    ])
+                title.draw(at: NSPoint(x: 0, y: -1))
+                let arrow = NSBezierPath()
+                arrow.move(to: NSPoint(x: 14, y: 10))
+                arrow.line(to: NSPoint(x: 16.5, y: 7.5))
+                arrow.line(to: NSPoint(x: 19, y: 10))
+                arrow.lineWidth = 1.5
+                arrow.lineCapStyle = .round
+                arrow.lineJoinStyle = .round
+                NSColor.black.setStroke()
+                arrow.stroke()
+                return true
+            }
+            image.isTemplate = true
+            image.accessibilityDescription = label
+            item.image = image
+        } else {
+            item.image = symbol(name, label)
+        }
+        item.label = String(label.prefix(while: { $0 != " " }))
+        item.toolTip = label
+        item.tag = tag
+        item.target = self
+        item.action = action
+        item.isBordered = true
+        item.autovalidates = false
+        if index == 0 {
+            outlineButton = item
+            item.isNavigational = true
+        }
+        return item
+    }
+    @objc func viewChanged(_ sender: NSToolbarItemGroup) { setMode(sender.selectedIndex) }
+    @objc func viewMenu(_ sender: NSMenuItem) { setMode(sender.tag) }
+    func setMode(_ index: Int) {
+        guard (0...2).contains(index) else { return }
+        let previous = mode
+        mode = index
+        Prefs.defaults.set(index, forKey: "viewMode")
+        modeControl?.selectedIndex = mode
+        layout()
+        if editing {
+            window?.makeFirstResponder(writer)
+            if previous == 2, Prefs.sync, let pin = readingPosition {
+                alignEditorToPreview(pin.line, pin.ratio)
+            }
+            readingPosition = nil
+        } else {
+            window?.makeFirstResponder(preview.web)
+            if previous == 0, Prefs.sync { alignPreviewToEditor() }
+        }
+        if mode == 1 { syncPreview() }
+    }
+    @objc func toggleOutline() {
+        let show = sidebar.isHidden
+        Prefs.defaults.set(show, forKey: "outlineShown")
+        showOutline(show)
+    }
+    @objc func toggleSync() { Prefs.set("sync", !Prefs.sync) }
+    @objc func refresh() {
+        updateStats()
+        render(reload: true)
+    }
+    @objc func findText(_ sender: NSMenuItem) {
+        if !editing { setMode(1) }
+        window?.makeFirstResponder(writer)
+        writer.performTextFinderAction(sender)
+    }
+    @objc func format(_ sender: AnyObject) {
+        let tag = (sender as? NSToolbarItem)?.tag ?? (sender as? NSMenuItem)?.tag ?? -1
+        let edit: Edit
+        switch tag {
+        case 0...6: edit = .header(tag)
+        case 10: edit = .wrap("**", "**", "粗体文字")
+        case 11: edit = .wrap("*", "*", "斜体文字")
+        case 12: edit = .wrap("~~", "~~", "删除文字")
+        case 13: edit = .wrap("`", "`", "代码")
+        case 14: edit = .link
+        case 15: edit = .prefix("- ")
+        case 16: edit = .prefix("1. ")
+        case 17: edit = .prefix("- [ ] ")
+        case 18: edit = .prefix("> ")
+        case 19: edit = .code
+        case 20: edit = .table
+        case 21: edit = .rule
+        default: return
+        }
+        if !editing { setMode(1) }
+        window?.makeFirstResponder(writer)
+        writer.apply(edit)
+    }
+    func pop(_ menu: NSMenu) {
+        let p = window?.mouseLocationOutsideOfEventStream ?? .zero
+        menu.popUp(
+            positioning: nil,
+            at: NSPoint(x: min(p.x, background.bounds.width - 150), y: background.bounds.height - 1), in: background
+        )
+    }
+    @objc func headingMenu() {
+        let menu = NSMenu()
+        Self.headingsMenu(menu)
+        pop(menu)
+    }
+    static func headingsMenu(_ menu: NSMenu) {
+        for (i, label) in ["正文", "一级标题", "二级标题", "三级标题", "四级标题", "五级标题", "六级标题"].enumerated() {
+            menu.command(label, #selector(format), String(i), [.control, .command], tag: i)
+        }
+    }
+    @objc func listMenu() {
+        let menu = NSMenu()
+        Self.lists(menu)
+        pop(menu)
+    }
+    static func lists(_ menu: NSMenu) {
+        for (i, label) in ["无序列表", "有序列表", "任务列表", "引用", "代码块", "表格", "分隔线"].enumerated() {
+            menu.command(
+                label, #selector(format), ["u", "o", "l", ".", "c", "t", "-"][i], [.command, .shift], tag: i + 15)
+        }
+    }
+    @objc func themeMenu() {
+        let menu = NSMenu()
+        Self.themes(menu)
+        pop(menu)
+    }
+    static func themes(_ menu: NSMenu) {
+        for (i, label) in ["跟随系统", "浅色", "深色"].enumerated() { menu.command(label, #selector(chooseTheme), tag: i) }
+        menu.divider()
+        for (i, label) in ["青瓷", "纸笺", "石墨"].enumerated() {
+            menu.command(label, #selector(chooseTheme), tag: i + 3)
+        }
+        menu.divider()
+        menu.command("等宽字体", #selector(chooseTheme), tag: 6)
+        menu.command("放大字号", #selector(chooseTheme), "=", tag: 7)
+        menu.command("缩小字号", #selector(chooseTheme), "-", tag: 8)
+        menu.command("恢复默认字号", #selector(chooseTheme), "0", tag: 9)
+        menu.divider()
+        menu.command("载入预览 CSS…", #selector(chooseTheme), tag: 10)
+        menu.command("清除自定义 CSS", #selector(chooseTheme), tag: 11)
+        menu.command("显示 HTTPS 远程图片", #selector(chooseTheme), tag: 12)
+    }
+    @objc func chooseTheme(_ sender: NSMenuItem) {
+        switch sender.tag {
+        case 0...2: Prefs.set("mode", ["system", "light", "dark"][sender.tag])
+        case 3...5: Prefs.set("theme", ["jade", "paper", "mono"][sender.tag - 3])
+        case 6: Prefs.set("mono", !Prefs.mono)
+        case 7: Prefs.set("size", min(32, Int(Prefs.size) + 1))
+        case 8: Prefs.set("size", max(11, Int(Prefs.size) - 1))
+        case 9: Prefs.set("size", 16)
+        case 10:
+            let panel = NSOpenPanel()
+            panel.allowedContentTypes = [UTType(filenameExtension: "css") ?? .plainText]
+            panel.beginSheetModal(for: window!) { result in
+                if result == .OK, let url = panel.url {
+                    do { Prefs.set("css", try String(contentsOf: url, encoding: .utf8)) } catch {
+                        NSApp.presentError(error)
+                    }
+                }
+            }
+        case 11: Prefs.set("css", "")
+        case 12: Prefs.set("remote", !Prefs.remote)
+        default: break
+        }
+    }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(toggleOutline): item.state = sidebar.isHidden ? .off : .on
+        case #selector(toggleTools): item.title = window?.toolbar?.isVisible == true ? "隐藏工具栏" : "显示工具栏"
+        case #selector(toggleStatus): item.title = statusShown ? "隐藏状态栏" : "显示状态栏"
+        case #selector(chooseReadingWidth(_:)): item.state = preview.readingWidth == item.tag ? .on : .off
+        case #selector(stepReadingWidth(_:)): return mode != 0 && preview.ready && !preview.measuring
+        case #selector(toggleSync): item.state = Prefs.sync ? .on : .off
+        case #selector(viewMenu): item.state = item.tag == mode ? .on : .off
+        case #selector(chooseTheme):
+            switch item.tag {
+            case 0...2: item.state = Prefs.mode == ["system", "light", "dark"][item.tag] ? .on : .off
+            case 3...5: item.state = Prefs.theme == ["jade", "paper", "mono"][item.tag - 3] ? .on : .off
+            case 6: item.state = Prefs.mono ? .on : .off
+            case 11: return !Prefs.css.isEmpty
+            case 12: item.state = Prefs.remote ? .on : .off
+            default: break
+            }
+        default: break
+        }
+        return true
+    }
+}

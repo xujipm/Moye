@@ -1,0 +1,13 @@
+.build/
+dist/
+node_modules/
+.DS_Store
+*.xcuserstate
+.env
+.env.*
+*.log
+*.xcuserdatad/
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile

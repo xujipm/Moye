@@ -1,0 +1,14 @@
+{
+  "name": "moye-preview",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bundle": "esbuild Web/render.js --bundle --minify --target=safari17 --outfile=Vendor/render.min.js --legal-comments=none && node Tools/licenses.mjs",
+    "test": "node --test Tests/render.test.mjs"
+  },
+  "dependencies": {
+    "markdown-it": "15.2.1",
+    "highlight.js": "11.13.0"
+  },
+  "devDependencies": { "esbuild": "0.28.2" }
+}
