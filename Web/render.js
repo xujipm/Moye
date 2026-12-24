@@ -28,6 +28,17 @@ const md = new MarkdownIt({
 })
 
 const textOf = t => (t.children||[]).map(x => x.type==='softbreak'?' ':x.content).join('').trim()
+function heading(tokens, index) {
+  const token=tokens[index]
+  return {line:token.map[0],level:Number(token.tag.slice(1)),title:textOf(tokens[index+1])||'未命名标题'}
+}
+// A hidden preview still supplies the outline. Skip HTML, syntax highlighting,
+// image requests and layout until that preview is actually needed.
+globalThis.moyeOutline=source=>{
+  const tokens=md.parse(source,{}), headings=[]
+  for(let i=0;i<tokens.length;i++) if(tokens[i].type==='heading_open') headings.push(heading(tokens,i))
+  return headings
+}
 function render(source, external=false) {
   const env = {}, tokens = md.parse(source, env), headings = [], ids = new Set()
   for (let i=0;i<tokens.length;i++) {
@@ -40,7 +51,7 @@ function render(source, external=false) {
       while (ids.has(id)) id=base+'-'+n++
       ids.add(id)
       t.attrSet('id',id)
-      headings.push({line:t.map[0],level:Number(t.tag.slice(1)),title:label||'未命名标题'})
+      headings.push(heading(tokens,i))
     }
     if (t.type!=='inline') continue
     if (tokens[i-2]?.type==='list_item_open' && t.children[0]?.type==='text' && /^\[[xX ]\]\s/.test(t.children[0].content)) {

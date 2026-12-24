@@ -29,6 +29,9 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     var lines = Lines("")
     var palette = Palette(dark: false, style: "jade")
     var pending: DispatchWorkItem?
+    var statsJob: DispatchWorkItem?
+    var needsPreview = false
+    var needsStyle = false
     var scrollJob: DispatchWorkItem?
     var styleJob: DispatchWorkItem?
     var syncPause: TimeInterval = 0
@@ -36,6 +39,9 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     var mode = LayoutPreferences.mode
     var splitRatio = LayoutPreferences.split
     var outlineWidth = LayoutPreferences.outlineWidth
+    var instantWidth = LayoutPreferences.instantWidth
+    let instantLeft = Divider()
+    let instantRight = Divider()
     var statusShown = LayoutPreferences.showStatus
     let outlineDivider = Divider()
     var modeControl: NSToolbarItemGroup?
@@ -46,6 +52,7 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     var lastPreviewError: String?
     var doc: MoyeDocument? { document as? MoyeDocument }
     var editing: Bool { mode != 2 }
+    var showsPreview: Bool { mode == 1 || mode == 2 }
 
     init() {
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -92,6 +99,7 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         scroll.documentView = writer
         scroll.contentView.postsBoundsChangedNotifications = true
         writer.delegate = self
+        writer.compositionEnded = { [weak self] in self?.scheduleUpdate() }
         writer.insertImage = { [weak self] data, ext in self?.storeImage(data, ext) }
         NotificationCenter.default.addObserver(
             self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification,
@@ -104,7 +112,9 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         preview.onHeadings = { [weak self] h in self?.updateHeadings(h) }
         preview.onJump = { [weak self] line in self?.jump(line) }
         preview.onTask = { [weak self] line in
-            guard let self, line >= 0, line < self.lines.count, !self.writer.hasMarkedText() else {
+            guard let self, line >= 0, line < self.lines.count, !self.writer.hasMarkedText(),
+                !self.needsPreview
+            else {
                 self?.render()
                 return
             }
@@ -116,6 +126,7 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
             self?.lastPreviewError = error.localizedDescription
             self?.status.stringValue = "预览失败 · 点击「显示」中的「刷新预览」重试"
             self?.status.toolTip = error.localizedDescription
+            self?.flushPreview()
         }
     }
     func setupOutline() {
@@ -180,17 +191,17 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     }
     // A pixel offset points at a different sentence after TextKit rewraps.
     // Keep the visible source line and the fraction read within that line.
-    private enum ReadingAnchor {
+    enum ReadingAnchor {
         case top, bottom
         case line(CGFloat)
     }
-    private func editorAnchor() -> ReadingAnchor {
+    func editorAnchor() -> ReadingAnchor {
         let y = scroll.contentView.bounds.minY
         if y <= 0.5 { return .top }
         if y >= writer.bounds.height - scroll.contentSize.height - 1 { return .bottom }
         return .line(writer.linePosition(lines, scrollY: y))
     }
-    private func restoreEditor(_ anchor: ReadingAnchor) {
+    func restoreEditor(_ anchor: ReadingAnchor) {
         guard let container = writer.textContainer, let layout = writer.layoutManager else { return }
         // Complete the visible layout now so that a deferred clip-view adjustment
         // cannot displace the heading as the divider passes over a line break.
@@ -199,7 +210,11 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         switch anchor {
         case .top: y = 0
         case .bottom:
-            layout.ensureLayout(for: container)
+            if layout.allowsNonContiguousLayout {
+                layout.ensureLayout(forCharacterRange: lines.range(lines.count - 1))
+            } else {
+                layout.ensureLayout(for: container)
+            }
             y = writer.bounds.height - scroll.contentSize.height
         case .line(let line):
             let index = Int(line)
@@ -220,28 +235,43 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         for v in [status, location, statusRule] { v.isHidden = !statusShown }
         let available = max(0, b.width - leftInset)
         let left =
-            mode == 0
+            !showsPreview
             ? available : mode == 2 ? 0 : max(0, min(available - 220, max(220, round(available * splitRatio))))
         let height = max(1, b.height - footer)
-        let resizing = loaded && editing && scroll.frame.size != NSSize(width: left, height: height)
+        let inset = mode == 3 ? instantInset : max(24, max(min(36, round(left * 0.055)), round((left - 760) / 2)))
+        let resizing =
+            loaded && editing
+            && (scroll.frame.size != NSSize(width: left, height: height)
+                || writer.textContainerInset.width != inset)
         let anchor = resizing ? editorAnchor() : nil
         sidebar.frame = NSRect(x: 10, y: footer + 10, width: outlinePanelWidth, height: max(1, height - 20))
         outlineDivider.frame = NSRect(x: leftInset - 8, y: footer + 12, width: 8, height: max(1, height - 24))
         scroll.isHidden = mode == 2
-        preview.web.isHidden = mode == 0
+        preview.web.isHidden = !showsPreview
         divider.isHidden = mode != 1
         if mode != 2 {
+            // Reduce margins first when narrowing the pane. Otherwise TextKit
+            // briefly lays out the whole manuscript at near-zero line width.
+            if writer.textContainerInset.width > inset {
+                writer.textContainerInset = NSSize(width: inset, height: 31)
+            }
             scroll.frame = NSRect(x: leftInset, y: footer, width: left, height: height)
-            let inset = max(24, max(min(36, round(left * 0.055)), round((left - 760) / 2)))
             if writer.textContainerInset.width != inset {
                 writer.textContainerInset = NSSize(width: inset, height: 31)
             }
         }
-        if mode != 0 {
+        if showsPreview {
             preview.web.frame = NSRect(x: leftInset + left, y: footer, width: available - left, height: height)
         }
+        if resizing && mode == 3 && writer.live.enabled { writer.highlight() }
         if let anchor { restoreEditor(anchor) }
         divider.frame = NSRect(x: leftInset + left - 6.5, y: footer, width: 13, height: height)
+        instantLeft.isHidden = mode != 3
+        instantRight.isHidden = mode != 3
+        if mode == 3 {
+            instantLeft.frame = NSRect(x: leftInset + inset - 20, y: footer, width: 18, height: height)
+            instantRight.frame = NSRect(x: b.width - inset + 2, y: footer, width: 18, height: height)
+        }
         statusRule.frame = NSRect(x: 0, y: footer - 1, width: b.width, height: 1)
         status.frame = NSRect(x: 21, y: 6, width: b.width * 0.54, height: 19)
         syncButton.isHidden = !statusShown || mode != 1
@@ -252,15 +282,22 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     func windowDidBecomeKey(_ notification: Notification) { layout() }
     func windowDidResignKey(_ notification: Notification) { _ = cancelResize() }
     func windowWillClose(_ notification: Notification) {
+        loaded = false
         pending?.cancel()
+        statsJob?.cancel()
         styleJob?.cancel()
         scrollJob?.cancel()
     }
     func loadFile(_ value: String) {
         loaded = false
+        pending?.cancel()
+        pending = nil
+        statsJob?.cancel()
+        writer.live.clearImages()
         readingPosition = nil
-        writer.string = value
         lines = Lines(value)
+        writer.layoutManager?.allowsNonContiguousLayout = lines.usesViewport
+        writer.string = value
         writer.setSelectedRange(NSRange(location: 0, length: 0))
         loaded = true
         preview.folder = doc?.fileURL?.deletingLastPathComponent()
@@ -270,7 +307,18 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     }
     func refreshURL() {
         preview.folder = doc?.fileURL?.deletingLastPathComponent()
+        writer.live.clearImages()
+        if mode == 3 { configureWriter() }
         render(reload: true)
+    }
+    func configureWriter() {
+        guard loaded else { return }
+        needsStyle = writer.hasMarkedText()
+        guard !needsStyle else { return }
+        scroll.backgroundColor = mode == 3 ? palette.preview : palette.editor
+        writer.live.folder = preview.folder
+        writer.live.lines = lines
+        writer.configure(palette, size: Prefs.size, useMono: Prefs.mono, instant: mode == 3)
     }
     func restyle() {
         guard loaded, let window else { return }
@@ -279,9 +327,8 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         window.backgroundColor = palette.editor
         background.wantsLayer = true
         background.layer?.backgroundColor = palette.editor.cgColor
-        scroll.backgroundColor = palette.editor
         preview.web.underPageBackgroundColor = palette.preview
-        if !writer.hasMarkedText() { writer.configure(palette, size: Prefs.size, useMono: Prefs.mono) }
+        configureWriter()
         syncButton.image = symbol(Prefs.sync ? "link" : "link.badge.plus", "同步滚动")
         syncButton.title = Prefs.sync ? " 同步滚动" : " 独立滚动"
         syncButton.contentTintColor = Prefs.sync ? palette.accent : .secondaryLabelColor
@@ -289,14 +336,22 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         layout()
         render()
     }
-    func render(reload: Bool = false) {
+    func flushPreview() {
+        if (needsPreview || (showsPreview && preview.outlineOnly)) && !writer.hasMarkedText() { render() }
+    }
+    func render(reload: Bool = false, forExport: Bool = false) {
         guard loaded, preview.ready else { return }
+        needsPreview = false
         lastPreviewError = nil
         preview.render(
             writer.string, palette: palette, size: Prefs.size + 1, sync: Prefs.sync, css: Prefs.css,
-            external: Prefs.remote, reload: reload
+            external: Prefs.remote, reload: reload, outlineOnly: !showsPreview && !forExport && !reload
         ) { [weak self] in
             guard let self else { return }
+            if self.needsPreview {
+                if self.pending == nil { self.flushPreview() }
+                return
+            }
             if Prefs.sync && self.mode == 1 && ProcessInfo.processInfo.systemUptime > self.syncPause {
                 self.syncPreview()
             }
@@ -339,28 +394,54 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         let value = writer.string
         doc?.file.text = value
         lines = Lines(value)
-        pending?.cancel()
-        guard !writer.hasMarkedText() else { return }
+        if let layout = writer.layoutManager, layout.allowsNonContiguousLayout != lines.usesViewport {
+            layout.allowsNonContiguousLayout = lines.usesViewport
+        }
+        writer.live.lines = lines
+        needsPreview = true
+        scheduleUpdate()
+    }
+    func scheduleUpdate() {
+        guard loaded, !writer.hasMarkedText() else { return }
+        // Word segmentation may take longer than a frame on long manuscripts.
+        // Only defer the counter until typing pauses, never the actual rendering.
+        statsJob?.cancel()
+        let stats = DispatchWorkItem { [weak self] in self?.updateStats() }
+        statsJob = stats
+        DispatchQueue.main.asyncAfter(deadline: .now() + (lines.length > 90000 ? 0.28 : 0.1), execute: stats)
+        guard pending == nil else { return }
         let job = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.writer.highlight()
-            self.updateStats()
-            self.render()
+            self.pending = nil
+            guard self.loaded, !self.writer.hasMarkedText() else { return }
+            if !self.preview.rendering { self.flushPreview() }
+            if self.needsStyle { self.configureWriter() } else { self.writer.highlight() }
         }
         pending = job
-        DispatchQueue.main.asyncAfter(deadline: .now() + (lines.length > 90000 ? 0.23 : 0.065), execute: job)
+        let delay = lines.length > 90000 ? 0.075 : lines.length > 25000 ? 0.035 : 0.016
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: job)
     }
     func textViewDidChangeSelection(_ notification: Notification) {
-        if loaded && !writer.hasMarkedText() { updateLocation() }
+        guard loaded, !writer.hasMarkedText() else { return }
+        updateLocation()
+        if mode == 3 { writer.live.selectionChanged(in: writer) }
     }
     @objc func scrolled() {
         guard loaded else { return }
-        if lines.length > 90000 && abs(scroll.contentView.bounds.minY - lastHighlightY) > 230 {
+        if lines.usesViewport && abs(scroll.contentView.bounds.minY - lastHighlightY) > 230 && styleJob == nil {
             lastHighlightY = scroll.contentView.bounds.minY
-            styleJob?.cancel()
-            let item = DispatchWorkItem { [weak self] in self?.writer.highlight() }
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.loaded else { return }
+                self.styleJob = nil
+                self.lastHighlightY = self.scroll.contentView.bounds.minY
+                if self.mode == 3 {
+                    self.writer.live.update(in: self.writer, preservingPosition: true)
+                } else {
+                    self.writer.highlight()
+                }
+            }
             styleJob = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.024, execute: item)
         }
         guard mode == 1, Prefs.sync, ProcessInfo.processInfo.systemUptime > syncPause, scrollJob == nil else {
             return

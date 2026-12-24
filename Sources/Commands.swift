@@ -17,16 +17,21 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
         if id == ids[9] {
-            let labels = ["仅编辑", "双栏", "仅预览"]
+            let labels = LayoutPreferences.modes
             let group = NSToolbarItemGroup(
                 itemIdentifier: id,
                 images: zip(
-                    ["rectangle.lefthalf.filled", "rectangle.split.2x1", "rectangle.righthalf.filled"], labels
+                    [
+                        "rectangle.lefthalf.filled", "rectangle.split.2x1", "rectangle.righthalf.filled",
+                        "wand.and.stars",
+                    ], labels
                 ).map { symbol($0, $1) }, selectionMode: .selectOne, labels: labels, target: self,
                 action: #selector(viewChanged))
             group.label = "视图"
+            group.visibilityPriority = .high
             group.selectedIndex = mode
             for (i, item) in group.subitems.enumerated() { item.toolTip = labels[i] + "  ⌘\(i+1)" }
+            group.subitems.last?.toolTip = "即时渲染  ⌘4 · 点击段落编辑 Markdown 标记"
             group.controlRepresentation = .expanded
             modeControl = group
             return group
@@ -89,12 +94,21 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
     @objc func viewChanged(_ sender: NSToolbarItemGroup) { setMode(sender.selectedIndex) }
     @objc func viewMenu(_ sender: NSMenuItem) { setMode(sender.tag) }
     func setMode(_ index: Int) {
-        guard (0...2).contains(index) else { return }
+        guard LayoutPreferences.modes.indices.contains(index) else { return }
         let previous = mode
+        let changeStyle = (previous == 3) != (index == 3)
+        let anchor = changeStyle && editing ? editorAnchor() : nil
+        if previous != index, writer.hasMarkedText() { writer.unmarkText() }
         mode = index
         Prefs.defaults.set(index, forKey: "viewMode")
         modeControl?.selectedIndex = mode
+        // Leave the decorated layout at its original width. In particular,
+        // never squeeze a live image or wide table into the source pane.
+        if previous == 3 && changeStyle { configureWriter() }
         layout()
+        if mode == 3 && changeStyle { configureWriter() }
+        if editing, let anchor { restoreEditor(anchor) }
+        if showsPreview && previous != index { flushPreview() }
         if editing {
             window?.makeFirstResponder(writer)
             if previous == 2, Prefs.sync, let pin = readingPosition {
@@ -103,7 +117,7 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
             readingPosition = nil
         } else {
             window?.makeFirstResponder(preview.web)
-            if previous == 0, Prefs.sync { alignPreviewToEditor() }
+            if previous == 0 || previous == 3, Prefs.sync { alignPreviewToEditor() }
         }
         if mode == 1 { syncPreview() }
     }
@@ -114,6 +128,8 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
     }
     @objc func toggleSync() { Prefs.set("sync", !Prefs.sync) }
     @objc func refresh() {
+        writer.live.clearImages()
+        if mode == 3 { configureWriter() }
         updateStats()
         render(reload: true)
     }
@@ -222,8 +238,11 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
         case #selector(toggleOutline): item.state = sidebar.isHidden ? .off : .on
         case #selector(toggleTools): item.title = window?.toolbar?.isVisible == true ? "隐藏工具栏" : "显示工具栏"
         case #selector(toggleStatus): item.title = statusShown ? "隐藏状态栏" : "显示状态栏"
-        case #selector(chooseReadingWidth(_:)): item.state = preview.readingWidth == item.tag ? .on : .off
-        case #selector(stepReadingWidth(_:)): return mode != 0 && preview.ready && !preview.measuring
+        case #selector(chooseReadingWidth(_:)):
+            item.state = (mode == 3 ? instantWidth : preview.readingWidth) == item.tag ? .on : .off
+            return mode == 3 || showsPreview
+        case #selector(stepReadingWidth(_:)):
+            return mode == 3 || (showsPreview && preview.ready && !preview.measuring)
         case #selector(toggleSync): item.state = Prefs.sync ? .on : .off
         case #selector(viewMenu): item.state = item.tag == mode ? .on : .off
         case #selector(chooseTheme):

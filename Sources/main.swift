@@ -59,7 +59,7 @@ import AppKit
     }
     @objc func about() {
         NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationName: "墨页", .credits: NSAttributedString(string: "为 Mac 打造的双栏 Markdown 编辑器"),
+            .applicationName: "墨页", .credits: NSAttributedString(string: "为 Mac 打造的 Markdown 编辑器"),
         ])
     }
     @objc func license() { NSWorkspace.shared.open(Asset.url("第三方许可.txt")) }
@@ -69,7 +69,8 @@ import AppKit
         alert.informativeText = """
             ⌘N  新建文稿　　　  ⌘O  打开文稿
             ⌘S  保存　　　　　  ⇧⌘S  另存为
-            ⌘1  仅编辑　　　　  ⌘2  双栏　　　  ⌘3  仅预览
+            ⌘1  仅编辑　　　　  ⌘2  双栏
+            ⌘3  仅预览　　　　  ⌘4  即时渲染
             ⌥⌘O  切换大纲　　  ⌥⌘S  同步滚动
             ⌥⌘T  切换工具栏　   ⌥⌘/  切换状态栏
             ⌥⌘[  收窄正文　　   ⌥⌘]  加宽正文
@@ -141,7 +142,7 @@ import AppKit
         format.divider()
         Workspace.lists(format)
         let view = main.sub("显示")
-        for (i, label) in ["仅编辑", "双栏", "仅预览"].enumerated() {
+        for (i, label) in LayoutPreferences.modes.enumerated() {
             view.command(label, #selector(Workspace.viewMenu(_:)), String(i + 1), tag: i)
         }
         view.divider()

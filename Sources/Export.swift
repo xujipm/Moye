@@ -87,7 +87,7 @@ extension Workspace {
         }
     }
     func export(to url: URL, pdf: Bool) async throws {
-        render()
+        render(forExport: true)
         let html = try await preview.export(title: baseName)
         if pdf {
             let data = try await Pagination().make(html)
@@ -97,7 +97,7 @@ extension Workspace {
         }
     }
     @objc func printPreview() {
-        render()
+        render(forExport: true)
         Task {
             do {
                 let html = try await preview.export(title: baseName)

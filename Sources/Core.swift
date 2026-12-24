@@ -38,6 +38,7 @@ struct Lines {
     private(set) var starts = [0]
     let length: Int
     var count: Int { starts.count }
+    var usesViewport: Bool { length > 30000 || count > 800 }
     init(_ s: String) {
         var position = 0
         for unit in s.utf16 {

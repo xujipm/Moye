@@ -1,10 +1,35 @@
 import AppKit
+import JavaScriptCore
 import WebKit
 
 struct Heading: Equatable {
     let level: Int
     let line: Int
     let title: String
+    static func decode(_ value: Any?) -> [Heading] {
+        (value as? [[String: Any]] ?? []).compactMap { obj in
+            guard let level = obj["level"] as? Int, let line = obj["line"] as? Int,
+                let title = obj["title"] as? String
+            else { return nil }
+            return Heading(level: level, line: line, title: title)
+        }
+    }
+}
+
+// Hidden WKWebViews can throttle callbacks. Reuse the same offline parser on a
+// serial background actor for single-pane editing, without a DOM or a bridge.
+private actor OutlineParser {
+    static let shared = OutlineParser()
+    private var function: JSValue?
+    func parse(_ source: String) -> [Heading]? {
+        if function == nil {
+            guard let context = JSContext() else { return nil }
+            context.evaluateScript(Asset.text("render.min.js"))
+            function = context.objectForKeyedSubscript("moyeOutline")
+        }
+        guard let result = function?.call(withArguments: [source]), result.isArray else { return nil }
+        return Heading.decode(result.toArray())
+    }
 }
 enum Asset {
     static func url(_ name: String) -> URL { Bundle.main.resourceURL!.appendingPathComponent(name) }
@@ -21,6 +46,8 @@ enum Asset {
     var onHeadings: (([Heading]) -> Void)?
     var onError: ((Error) -> Void)?
     private(set) var ready = false
+    private(set) var rendering = false
+    private(set) var outlineOnly = false
     private var requested = 0
     private(set) var readingWidth = LayoutPreferences.readingWidth
     private(set) var measuring = false
@@ -74,6 +101,8 @@ enum Asset {
         onReady?()
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        requested += 1
+        rendering = false
         measuring = false
         ready = false
         web.loadHTMLString(Self.html, baseURL: nil)
@@ -86,29 +115,42 @@ enum Asset {
     }
     func render(
         _ source: String, palette: Palette, size: CGFloat, sync: Bool, css: String, external: Bool,
-        reload: Bool = false, after: (() -> Void)? = nil
+        reload: Bool = false, outlineOnly: Bool = false, after: (() -> Void)? = nil
     ) {
         guard ready else { return }
         requested += 1
+        rendering = true
+        self.outlineOnly = outlineOnly
         let ticket = requested
+        if outlineOnly {
+            Task { [weak self] in
+                let headings = await OutlineParser.shared.parse(source)
+                guard let self, ticket == self.requested else { return }
+                self.rendering = false
+                if let headings {
+                    self.onHeadings?(headings)
+                    after?()
+                } else {
+                    self.render(
+                        source, palette: palette, size: size, sync: sync, css: css,
+                        external: external, after: after)
+                }
+            }
+            return
+        }
         let options: [String: Any] = [
             "folder": folder?.path ?? "", "theme": palette.style, "size": size, "dark": palette.dark, "sync": sync,
-            "css": css, "external": external, "reload": reload,
+            "css": css, "external": external, "reload": reload, "ticket": ticket,
         ]
         web.callAsyncJavaScript(
             "return window.moyeUpdate(source,opts)", arguments: ["source": source, "opts": options], in: nil,
             in: .page
         ) { [weak self] result in
             guard let self, ticket == self.requested else { return }
+            self.rendering = false
             switch result {
             case .success(let output):
-                let headings = (output as? [[String: Any]] ?? []).compactMap { obj -> Heading? in
-                    guard let level = obj["level"] as? Int, let line = obj["line"] as? Int,
-                        let title = obj["title"] as? String
-                    else { return nil }
-                    return Heading(level: level, line: line, title: title)
-                }
-                self.onHeadings?(headings)
+                self.onHeadings?(Heading.decode(output))
                 after?()
             case .failure(let error): self.onError?(error)
             }
@@ -148,6 +190,10 @@ enum Asset {
                 return
             }
             let value = body["value"]
+            if kind == "jump" || kind == "task", body["ticket"] as? Int != owner.requested {
+                replyHandler(nil, nil)
+                return
+            }
             switch kind {
             case "measuring": owner.measuring = value as? Bool ?? false
             case "readingWidth":

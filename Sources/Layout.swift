@@ -3,16 +3,18 @@ import AppKit
 // Only explicit user choices update the saved layout. Window resizing must never
 // overwrite a preferred width with a temporarily constrained measurement.
 struct LayoutPreferences {
+    static let modes = ["仅编辑", "双栏", "仅预览", "即时渲染"]
     static let keys = [
         "viewMode", "split", "outlineShown", "outlineWidth", "toolbarShown", "statusShown", "readingWidth",
+        "instantWidth",
     ]
     static let initial: [String: Any] = [
         "viewMode": 1, "split": 0.5, "outlineShown": false, "outlineWidth": 205.0,
-        "toolbarShown": true, "statusShown": true, "readingWidth": 0,
+        "toolbarShown": true, "statusShown": true, "readingWidth": 0, "instantWidth": 0,
     ]
     static var mode: Int {
         let value = Prefs.defaults.integer(forKey: "viewMode")
-        return (0...2).contains(value) ? value : 1
+        return modes.indices.contains(value) ? value : 1
     }
     static var split: CGFloat {
         let value = Prefs.defaults.double(forKey: "split")
@@ -24,6 +26,7 @@ struct LayoutPreferences {
     static var showStatus: Bool { Prefs.defaults.bool(forKey: "statusShown") }
     // 0 follows the original theme, -1 fills the pane, positive values are CSS points.
     static var readingWidth: Int { normalized(Prefs.defaults.integer(forKey: "readingWidth")) }
+    static var instantWidth: Int { normalized(Prefs.defaults.integer(forKey: "instantWidth")) }
     static func normalized(_ n: Int) -> Int { n == -1 ? -1 : n <= 0 ? 0 : min(16384, max(144, n)) }
     static func reset() { for key in keys { Prefs.defaults.removeObject(forKey: key) } }
 }
@@ -50,6 +53,7 @@ final class WritingWindow: NSWindow {
 }
 
 final class Divider: NSView {
+    weak var scrollTarget: NSScrollView?
     var read: () -> CGFloat = { 0 }
     var valueAt: (CGFloat) -> CGFloat = { $0 }
     var update: (_ value: CGFloat, _ save: Bool) -> Void = { _, _ in }
@@ -131,14 +135,36 @@ final class Divider: NSView {
         if current.moved { update(current.original, false) }
         return true
     }
-    override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
+    override func scrollWheel(with event: NSEvent) {
+        if let scrollTarget {
+            scrollTarget.scrollWheel(with: event)
+        } else {
+            nextResponder?.scrollWheel(with: event)
+        }
+    }
 }
 
 extension Workspace {
     var outlinePanelWidth: CGFloat { min(outlineWidth, max(150, background.bounds.width - 458)) }
     var leftInset: CGFloat { sidebar.isHidden ? 0 : outlinePanelWidth + 18 }
+    private var instantMax: CGFloat { max(144, background.bounds.width - leftInset - 52) }
+    var instantInset: CGFloat {
+        let desired = instantWidth == -1 ? instantMax : instantWidth == 0 ? 760 : CGFloat(instantWidth)
+        return max(26, round((background.bounds.width - leftInset - desired) / 2))
+    }
+    private func boundedWidth(_ desired: CGFloat) -> Int {
+        desired >= instantMax ? -1 : Int(round(max(min(300, instantMax - 60), desired)))
+    }
+    private func setInstantWidth(_ width: Int, save: Bool = true) {
+        let next = LayoutPreferences.normalized(width)
+        if save { Prefs.defaults.set(next, forKey: "instantWidth") }
+        guard instantWidth != next else { return }
+        instantWidth = next
+        layout()
+    }
     func cancelResize() -> Bool {
-        divider.cancelDrag() || outlineDivider.cancelDrag() || preview.cancelMeasure()
+        divider.cancelDrag() || outlineDivider.cancelDrag() || instantLeft.cancelDrag()
+            || instantRight.cancelDrag() || preview.cancelMeasure()
     }
     func configureDividers() {
         divider.setAccessibilityLabel("编辑和预览分栏")
@@ -158,6 +184,21 @@ extension Workspace {
             return min(self.background.bounds.width - 458, x - 14)
         }
         outlineDivider.update = { [weak self] value, save in self?.setOutlineWidth(value, save: save) }
+        for guide in [instantLeft, instantRight] {
+            background.addSubview(guide)
+            guide.idleLine = false
+            guide.scrollTarget = scroll
+            guide.resetValue = 0
+            let direction: CGFloat = guide === instantLeft ? -1 : 1
+            guide.setAccessibilityLabel(direction < 0 ? "即时渲染正文左边距" : "即时渲染正文右边距")
+            guide.read = { [weak self] in CGFloat(self?.instantWidth ?? 0) }
+            guide.valueAt = { [weak self] x in
+                guard let self else { return 0 }
+                let middle = (self.background.bounds.width + self.leftInset) / 2
+                return CGFloat(self.boundedWidth(2 * ((x - middle) * direction - 11)))
+            }
+            guide.update = { [weak self] value, save in self?.setInstantWidth(Int(value), save: save) }
+        }
     }
     func setSplit(_ ratio: CGFloat, save: Bool = true) {
         if save { Prefs.defaults.set(ratio, forKey: "split") }
@@ -197,15 +238,21 @@ extension Workspace {
         layout()
     }
     @objc func chooseReadingWidth(_ sender: NSMenuItem) {
-        preview.setReadingWidth(sender.tag)
+        if mode == 3 { setInstantWidth(sender.tag) } else { preview.setReadingWidth(sender.tag) }
     }
     @objc func stepReadingWidth(_ sender: NSMenuItem) {
-        preview.stepMeasure(by: sender.tag)
+        if mode == 3 {
+            let current = background.bounds.width - leftInset - instantInset * 2
+            setInstantWidth(boundedWidth(current + CGFloat(sender.tag)))
+        } else {
+            preview.stepMeasure(by: sender.tag)
+        }
     }
     @objc func resetLayout() {
         LayoutPreferences.reset()
         splitRatio = LayoutPreferences.split
         outlineWidth = LayoutPreferences.outlineWidth
+        instantWidth = LayoutPreferences.instantWidth
         statusShown = LayoutPreferences.showStatus
         window?.toolbar?.isVisible = LayoutPreferences.showToolbar
         showOutline(LayoutPreferences.showOutline)
@@ -215,7 +262,7 @@ extension Workspace {
     static func addLayoutItems(to menu: NSMenu) {
         menu.command("工具栏", #selector(toggleTools), "t", [.command, .option])
         menu.command("状态栏", #selector(toggleStatus), "/", [.command, .option])
-        let widths = menu.sub("预览正文宽度")
+        let widths = menu.sub("正文宽度")
         for (title, value) in [("默认", 0), ("紧凑 · 520", 520), ("适中 · 680", 680), ("宽版 · 960", 960), ("铺满预览区", -1)] {
             widths.command(title, #selector(chooseReadingWidth(_:)), tag: value)
         }

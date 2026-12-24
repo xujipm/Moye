@@ -2,6 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import '../Vendor/render.min.js'
 const render=globalThis.moyeRender
+test('single-pane outline matches preview without rendering HTML',()=>{
+  const src='# 海**岛**\n\n## 🌊\n\n标题\n---\n\n~~~\n# 代码\n~~~\n\n> ## 岸边\n\n## '
+  assert.deepEqual(globalThis.moyeOutline(src),render(src).headings)
+})
 test('outline maps lines, duplicate headings, fenced heading',()=>{
   const src='# 海\n\n## 海\n\n```\n# 代码\n```'
   const out=render(src)

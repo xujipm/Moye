@@ -190,8 +190,14 @@ extension Integration {
             try await drag("right", 360)
             check(p.readingWidth == -1, "full width persisted as adaptive mode")
             w.window?.setContentSize(NSSize(width: 1020, height: 670))
-            await pause()
-            check(try await measured() == 968, "full width responds to window resizing")
+            // ResizeObserver is asynchronous and can be throttled when a build
+            // or another app obscures this window. Check the final width itself.
+            var adaptiveWidth = try await measured()
+            for _ in 0..<20 where adaptiveWidth != 968 {
+                await pause(50)
+                adaptiveWidth = try await measured()
+            }
+            check(adaptiveWidth == 968, "full width responds to window resizing (\(adaptiveWidth))")
             _ = try await p.run(
                 "document.querySelector('.reading-edge.right').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));return 1"
             )
@@ -237,6 +243,30 @@ extension Integration {
             check(w.splitRatio == 0.5 && LayoutPreferences.split == 0.5, "Escape reverts split")
             resize(w.divider, to: target)
             check(abs(w.splitRatio - 0.36) < 0.001 && w.outlineWidth == 260, "split and outline drag")
+            w.setMode(3)
+            check(
+                !w.instantLeft.isHidden && !w.instantRight.isHidden && w.divider.isHidden,
+                "instant document has two quiet margins")
+            let startWidth = w.writer.textContainer!.containerSize.width
+            resize(w.instantLeft, to: w.instantLeft.frame.midX + 40) {
+                check(
+                    w.instantWidth == 680 && LayoutPreferences.instantWidth == 0, "instant drag defers preference")
+                escape()
+            }
+            check(
+                w.instantWidth == 0 && w.writer.textContainer!.containerSize.width == startWidth,
+                "Escape restores instant width")
+            resize(w.instantRight, to: w.instantRight.frame.midX - 40)
+            check(
+                w.instantWidth == 680 && LayoutPreferences.instantWidth == 680
+                    && abs(w.writer.textContainer!.containerSize.width - 680) <= 1 && p.readingWidth == 560,
+                "instant margins adjust symmetrically and independently of preview")
+            let step = NSMenuItem()
+            step.tag = -32
+            w.stepReadingWidth(step)
+            check(
+                w.instantWidth == 648 && w.writer.textContainer!.containerSize.width == 648,
+                "instant width shortcut")
             w.toggleStatus()
             w.window?.toggleToolbarShown(nil)
             w.setMode(2)
@@ -267,6 +297,18 @@ extension Integration {
             w.toggleTools()
             await pause()
             check(w.modeControl?.selectedIndex == 2, "toolbar shows restored mode")
+            w.setMode(3)
+            check(
+                w.instantWidth == 648 && w.writer.textContainer!.containerSize.width == 648,
+                "instant width after relaunch")
+            w.window?.setContentSize(NSSize(width: 720, height: 450))
+            await pause(120)
+            check(
+                w.writer.textContainer!.containerSize.width <= 410 && w.instantWidth == 648,
+                "narrow instant mode preserves preferred width")
+            w.window?.setContentSize(NSSize(width: 1260, height: 670))
+            await pause(120)
+            check(w.writer.textContainer!.containerSize.width == 648, "instant mode restores preferred width")
             w.toggleTools()
             w.setMode(1)
             await pause()
@@ -287,7 +329,9 @@ extension Integration {
             check(
                 w.sidebar.isHidden && w.statusShown && w.window?.toolbar?.isVisible == true && w.mode == 1,
                 "reset chrome")
-            check(w.splitRatio == 0.5 && p.readingWidth == 0 && w.outlineWidth == 205, "reset widths")
+            check(
+                w.splitRatio == 0.5 && p.readingWidth == 0 && w.outlineWidth == 205 && w.instantWidth == 0,
+                "reset widths")
             Prefs.defaults.synchronize()
         }
         check(try doc.file.encode() == bytes && !doc.isDocumentEdited, "layout leaves Markdown untouched")

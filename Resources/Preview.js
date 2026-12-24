@@ -1,6 +1,7 @@
 (() => {
   const root=document.documentElement, paper=document.querySelector('article')
-  const send = (kind,value) => window.webkit.messageHandlers.moye.postMessage({kind,value})
+  let ticket=0
+  const send = (kind,value) => window.webkit.messageHandlers.moye.postMessage({kind,value,ticket})
   let revision=0, points=[], lines=0, syncing=false, suppress=0, lastPosition=null
   let assets=Promise.resolve(), cache=new Map(), previousFolder=''
   // Loading a local image replaces its URL with data. Compare against the small
@@ -99,11 +100,13 @@
   }
   window.moyeUpdate=(source,opts)=>{
     const current=++revision
+    ticket=opts.ticket
     syncing=opts.sync
-    root.dataset.theme=opts.theme
-    root.dataset.dark=String(opts.dark)
-    root.style.setProperty('--size',opts.size+'px')
-    document.getElementById('custom').textContent=opts.css
+    if(root.dataset.theme!==opts.theme) root.dataset.theme=opts.theme
+    if(root.dataset.dark!==String(opts.dark)) root.dataset.dark=String(opts.dark)
+    if(root.style.getPropertyValue('--size')!==opts.size+'px') root.style.setProperty('--size',opts.size+'px')
+    const custom=document.getElementById('custom')
+    if(custom.textContent!==opts.css) custom.textContent=opts.css
     const reloadImages=previousFolder!==opts.folder || opts.reload
     if(reloadImages || cache.size>30) cache.clear()
     previousFolder=opts.folder

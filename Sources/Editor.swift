@@ -34,12 +34,15 @@ struct Palette {
 
 final class WritingView: NSTextView {
     var insertImage: ((Data, String) -> Void)?
+    var compositionEnded: (() -> Void)?
+    let live = LiveMarkdown()
     var fontSize: CGFloat = 16
     var mono = true
     var palette = Palette(dark: false, style: "jade")
     var paragraph = NSMutableParagraphStyle()
     var baseFont: NSFont {
-        mono ? .monospacedSystemFont(ofSize: fontSize, weight: .regular) : .systemFont(ofSize: fontSize)
+        if live.enabled { return .systemFont(ofSize: fontSize + 1) }
+        return mono ? .monospacedSystemFont(ofSize: fontSize, weight: .regular) : .systemFont(ofSize: fontSize)
     }
     var base: [NSAttributedString.Key: Any] {
         [.font: baseFont, .foregroundColor: palette.text, .paragraphStyle: paragraph]
@@ -78,22 +81,38 @@ final class WritingView: NSTextView {
         v.registerForDraggedTypes([.fileURL, .png, .tiff, .string])
         return v
     }
-    func configure(_ colors: Palette, size: CGFloat, useMono: Bool) {
+    func configure(_ colors: Palette, size: CGFloat, useMono: Bool, instant: Bool = false) {
+        guard let storage = textStorage, let layout = layoutManager, !hasMarkedText() else { return }
+        let all = NSRange(location: 0, length: storage.length)
+        let changing = live.enabled != instant
+        live.reset(enabled: instant)
+        layout.delegate = instant ? live : nil
+        storage.delegate = instant ? live : nil
+        if changing {
+            for key in [NSAttributedString.Key.foregroundColor, .font, .backgroundColor] {
+                layout.removeTemporaryAttribute(key, forCharacterRange: all)
+            }
+        }
         palette = colors
         fontSize = size
         mono = useMono
         paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = max(4, round(size * 0.36))
+        paragraph.lineSpacing = max(4, round(size * (instant ? 0.45 : 0.36)))
         paragraph.defaultTabInterval = baseFont.maximumAdvancement.width * 4
         paragraph.tabStops = []
         paragraph.lineBreakMode = .byWordWrapping
-        backgroundColor = palette.editor
+        backgroundColor = instant ? palette.preview : palette.editor
         insertionPointColor = palette.accent
         selectedTextAttributes = [.backgroundColor: palette.accent.withAlphaComponent(0.2)]
         defaultParagraphStyle = paragraph
         typingAttributes = base
-        textStorage?.setAttributes(base, range: NSRange(location: 0, length: (string as NSString).length))
+        storage.setAttributes(base, range: all)
+        if changing {
+            layout.invalidateGlyphs(forCharacterRange: all, changeInLength: 0, actualCharacterRange: nil)
+        }
+        setAccessibilityLabel(instant ? "Markdown 即时渲染编辑区" : "Markdown 编辑区")
         highlight()
+        setNeedsDisplay(visibleRect)
     }
     private static let patterns: [NSRegularExpression] = [
         #"(?m)^\s{0,3}>[^\n]*"#,
@@ -108,12 +127,16 @@ final class WritingView: NSTextView {
 
     func highlight() {
         guard let layout = layoutManager, !hasMarkedText() else { return }
+        if live.enabled {
+            live.update(in: self)
+            return
+        }
         let source = string
         let length = (source as NSString).length
         let all = NSRange(location: 0, length: length)
         guard length > 0 else { return }
         let range: NSRange
-        if length > 90000, let container = textContainer {
+        if layout.allowsNonContiguousLayout, let container = textContainer {
             let area = visibleRect.insetBy(dx: 0, dy: -500)
             let glyphs = layout.glyphRange(forBoundingRect: area, in: container)
             range = (source as NSString).lineRange(
@@ -140,6 +163,23 @@ final class WritingView: NSTextView {
                 if let m = match { layout.addTemporaryAttributes(attrs, forCharacterRange: m.range) }
             }
         }
+    }
+    override func unmarkText() {
+        let wasMarked = hasMarkedText()
+        super.unmarkText()
+        if wasMarked { compositionEnded?() }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if live.enabled { live.draw(in: self, rect: dirtyRect) }
+    }
+    override func mouseDown(with event: NSEvent) {
+        if live.enabled, !hasMarkedText(), event.modifierFlags.intersection([.shift, .command, .option]).isEmpty,
+            live.handleClick(convert(event.locationInWindow, from: nil), in: self)
+        {
+            return
+        }
+        super.mouseDown(with: event)
     }
     @discardableResult func apply(_ edit: Edit, at range: NSRange? = nil, keepSelection: Bool = false) -> Bool {
         if hasMarkedText() { unmarkText() }

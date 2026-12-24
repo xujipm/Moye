@@ -96,6 +96,12 @@ import WebKit
                 try await p.run(
                     "return document.images[0]!==window.originalPicture && document.images[0].naturalWidth===1600")
                     as? Bool == true, "manual refresh re-reads pictures")
+            try await verifyLive(w, doc: doc, directory: dir)
+            if ProcessInfo.processInfo.environment["MOYE_LIVE_ONLY"] == "1" {
+                print("LIVE", count, "FAILED", failures)
+                fflush(stdout)
+                exit(failures == 0 ? 0 : 1)
+            }
             for ratio in [0.26, 0.72, 0.5] {
                 w.setSplit(ratio)
                 let immediate = w.scroll.contentView.bounds.minY
@@ -394,6 +400,13 @@ import WebKit
                 check(matches == win.headings.count, "report PDF all headings")
                 let blank = (0..<pdf.pageCount).filter { (pdf.page(at: $0)?.string ?? "").isEmpty }
                 check(blank.isEmpty, "no blank PDF pages")
+                let originalHeadings = win.headings
+                win.setMode(3)
+                await pause(140)
+                check(win.writer.live.enabled && win.headings == originalHeadings, "report outline in instant mode")
+                check(try report.file.encode() == bytes && !report.isDocumentEdited, "instant report byte round trip")
+                win.setMode(1)
+                check(win.writer.string == report.file.text, "return from instant report to split source")
                 report.close()
             }
         } catch {

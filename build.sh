@@ -7,7 +7,7 @@ extra=()
 options=(-O -whole-module-optimization)
 if [[ "${1:-}" == "test" ]]; then
     name=MoyeTest
-    extra=(-D INTEGRATION Tests/Integration.swift Tests/WindowProof.swift Tests/LayoutTests.swift)
+    extra=(-D INTEGRATION Tests/Integration.swift Tests/WindowProof.swift Tests/LayoutTests.swift Tests/LiveTests.swift)
     options=(-Onone)
 elif [[ "${1:-}" == "debug" ]]; then
     options=(-Onone)
