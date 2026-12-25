@@ -33,11 +33,39 @@ struct LayoutPreferences {
 
 final class WritingWindow: NSWindow {
     override func sendEvent(_ event: NSEvent) {
+        if let owner = windowController as? Workspace, owner.versions != nil {
+            if event.type == .keyDown && event.keyCode == 53 && attachedSheet == nil {
+                owner.versions?.dismiss()
+                return
+            }
+            super.sendEvent(event)
+            return
+        }
+        if let owner = windowController as? Workspace, owner.loaded {
+            if event.type == .mouseMoved {
+                owner.codeTools.hover(owner.writer.convert(event.locationInWindow, from: nil))
+            }
+            let menu = owner.quickInsert
+            if menu.active && (event.type == .leftMouseDown || event.type == .rightMouseDown)
+                && (!menu.visible || !menu.bounds.contains(menu.convert(event.locationInWindow, from: nil)))
+            {
+                menu.dismiss()
+            }
+            owner.tableEditor.track(event)
+        }
         // The insertion point stays in the editor while the mouse is dragging.
         // Consume Escape only if there is a pending resize to roll back.
         if event.type == .keyDown, event.keyCode == 53,
             let owner = windowController as? Workspace, owner.cancelResize()
         {
+            return
+        }
+        if event.type == .keyDown, event.keyCode == 53, let owner = windowController as? Workspace,
+            owner.search.visible, !owner.quickInsert.visible, !owner.tableEditor.active,
+            (firstResponder as? NSTextView)?.hasMarkedText() != true,
+            !owner.outlineSearch.hasFocus, attachedSheet == nil
+        {
+            owner.search.dismiss()
             return
         }
         super.sendEvent(event)
@@ -87,7 +115,7 @@ final class Divider: NSView {
     override func mouseExited(with event: NSEvent) { if drag == nil { handleY = nil } }
     override func draw(_ dirtyRect: NSRect) {
         if idleLine {
-            NSColor.separatorColor.setFill()
+            ((window?.windowController as? Workspace)?.palette.line ?? .separatorColor).setFill()
             NSRect(x: bounds.midX - 0.5, y: 0, width: 1, height: bounds.height).fill()
         }
         guard let handleY else { return }
@@ -163,7 +191,8 @@ extension Workspace {
         layout()
     }
     func cancelResize() -> Bool {
-        divider.cancelDrag() || outlineDivider.cancelDrag() || instantLeft.cancelDrag()
+        writer.pictureHandle.cancel() || divider.cancelDrag() || outlineDivider.cancelDrag()
+            || instantLeft.cancelDrag()
             || instantRight.cancelDrag() || preview.cancelMeasure()
     }
     func configureDividers() {
@@ -229,6 +258,7 @@ extension Workspace {
     @objc func toggleTools() {
         guard let toolbar = window?.toolbar else { return }
         toolbar.isVisible.toggle()
+        window?.titleVisibility = toolbar.isVisible ? .hidden : .visible
         Prefs.defaults.set(toolbar.isVisible, forKey: "toolbarShown")
         layout()
     }
@@ -255,6 +285,7 @@ extension Workspace {
         instantWidth = LayoutPreferences.instantWidth
         statusShown = LayoutPreferences.showStatus
         window?.toolbar?.isVisible = LayoutPreferences.showToolbar
+        window?.titleVisibility = LayoutPreferences.showToolbar ? .hidden : .visible
         showOutline(LayoutPreferences.showOutline)
         preview.setReadingWidth(LayoutPreferences.readingWidth)
         setMode(LayoutPreferences.mode)

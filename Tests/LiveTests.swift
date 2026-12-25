@@ -188,6 +188,7 @@ extension Integration {
         let addition = "\n\n## 码头\n\n**小船**"
         editor.insertText(addition, replacementRange: end())
         await pause(100)
+        for _ in 0..<15 where w.preview.rendering || w.needsPreview { await pause(30) }
         check(
             w.headings.last?.title == "码头" && attribute(.moyeHidden, "## 码头") != nil
                 && attribute(.moyeHidden, "**小船") == nil, "new headings render while caret line stays editable")

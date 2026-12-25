@@ -30,15 +30,15 @@ struct LivePhoto {
     }
 }
 
-private actor ThumbnailLoader {
+actor ThumbnailLoader {
     static let shared = ThumbnailLoader()
-    func load(_ url: URL) -> CGImage? {
+    func load(_ url: URL, maximum: Int = 1600) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1600,
+            kCGImageSourceThumbnailMaxPixelSize: maximum,
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
@@ -59,11 +59,11 @@ struct LiveTableRow {
         let column = width / CGFloat(alignments.count)
         var content = [NSAttributedString]()
         var tallest = ceil(size * 1.2)
+        let font = Typography().prose(size * 0.94, weight: header ? .semibold : .regular)
         for (index, alignment) in alignments.enumerated() {
             let style = NSMutableParagraphStyle()
             style.alignment = alignment
             style.lineBreakMode = .byWordWrapping
-            let font = NSFont.systemFont(ofSize: size * 0.94, weight: header ? .semibold : .regular)
             let cell = cellText(index < values.count ? values[index] : "", font, style)
             let bounds = cell.boundingRect(
                 with: NSSize(width: column - 20, height: .greatestFiniteMagnitude),
@@ -78,10 +78,16 @@ struct LiveTableRow {
     func draw(in rect: NSRect, colors: Palette) {
         let step = rect.width / CGFloat(cells.count)
         if header {
-            colors.accent.withAlphaComponent(0.07).setFill()
-            rect.fill()
+            colors.tint.setFill()
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: rect).addClip()
+            NSBezierPath(
+                roundedRect: NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height + 8),
+                xRadius: 8, yRadius: 8
+            ).fill()
+            NSGraphicsContext.restoreGraphicsState()
         }
-        colors.detail.withAlphaComponent(0.23).setFill()
+        colors.line.setFill()
         NSRect(x: rect.minX, y: rect.maxY - 1, width: rect.width, height: 1).fill()
         for (column, cell) in cells.enumerated() {
             cell.draw(
@@ -110,7 +116,7 @@ extension LiveMarkdown {
         }
     }
 
-    private func decorations(in view: WritingView, rect: NSRect, visit: (LiveDecoration, NSRect, Int) -> Void) {
+    func decorations(in view: WritingView, rect: NSRect, visit: (LiveDecoration, NSRect, Int) -> Void) {
         guard !rect.isEmpty, let storage = view.textStorage, storage.length > 0,
             let layout = view.layoutManager, let container = view.textContainer
         else { return }
@@ -125,7 +131,12 @@ extension LiveMarkdown {
             guard let item = value as? LiveDecoration else { return }
             let glyph = layout.glyphIndexForCharacter(at: range.location)
             var line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            if case .quote = item {
+            let fullLine: Bool
+            switch item {
+            case .quote, .code: fullLine = true
+            default: fullLine = false
+            }
+            if fullLine {
                 let end = NSMaxRange(source.lineRange(for: NSRange(location: range.location, length: 0))) - 1
                 line = line.union(
                     layout.lineFragmentRect(forGlyphAt: layout.glyphIndexForCharacter(at: end), effectiveRange: nil)
@@ -136,14 +147,62 @@ extension LiveMarkdown {
         }
     }
 
+    func pictureHit(_ point: NSPoint, view: WritingView) -> PictureHit? {
+        var found: PictureHit?
+        decorations(in: view, rect: NSRect(x: point.x, y: point.y, width: 1, height: 1)) { item, line, start in
+            guard case .photo(let image, let size) = item else { return }
+            let box = NSRect(
+                x: line.midX - size.width / 2, y: line.minY + 5, width: size.width, height: size.height)
+            if box.contains(point) { found = PictureHit(line: lines.index(at: start), image: image, rect: box) }
+        }
+        return found
+    }
+
     private func taskBox(_ rect: NSRect, indent: CGFloat, size: CGFloat) -> NSRect {
         NSRect(x: rect.minX + indent + 1, y: rect.minY + round(size * 0.16), width: size, height: size)
+    }
+
+    // Opaque paper and code fills go below the glyphs, so token colors,
+    // system selection and the insertion caret keep their contrast.
+    func drawBackground(in view: WritingView, rect: NSRect) {
+        let colors = view.palette
+        decorations(in: view, rect: rect.intersection(view.visibleRect)) { item, line, start in
+            switch item {
+            case .quote:
+                colors.tint.setFill()
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(rect: line).addClip()
+                NSBezierPath(
+                    roundedRect: NSRect(x: line.minX - 8, y: line.minY, width: line.width + 8, height: line.height),
+                    xRadius: 7, yRadius: 7
+                ).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                colors.accent.setFill()
+                NSRect(x: line.minX, y: line.minY, width: 2, height: line.height).fill()
+            case .code:
+                colors.codePaper.setFill()
+                let n = lines.index(at: start)
+                if blocks[n] == .fence {
+                    let opening = blocks[n - 1] != .code && (blocks[n + 1] == .code || blocks[n - 1] != .fence)
+                    let rounded = NSRect(
+                        x: line.minX, y: line.minY - (opening ? 0 : 10), width: line.width, height: line.height + 10
+                    )
+                    NSGraphicsContext.saveGraphicsState()
+                    NSBezierPath(rect: line).addClip()
+                    NSBezierPath(roundedRect: rounded, xRadius: 10, yRadius: 10).fill()
+                    NSGraphicsContext.restoreGraphicsState()
+                } else {
+                    line.fill()
+                }
+            default: break
+            }
+        }
     }
 
     func draw(in view: WritingView, rect: NSRect) {
         let colors = view.palette
         let size = view.fontSize + 1
-        decorations(in: view, rect: rect.intersection(view.visibleRect)) { item, line, _ in
+        decorations(in: view, rect: rect.intersection(view.visibleRect)) { item, line, start in
             switch item {
             case .photo(let photo, let target):
                 let box = NSRect(
@@ -164,16 +223,9 @@ extension LiveMarkdown {
                 }
                 NSGraphicsContext.restoreGraphicsState()
             case .table(let row): row.draw(in: line, colors: colors)
-            case .quote:
-                colors.accent.withAlphaComponent(0.08).setFill()
-                line.fill()
-                colors.accent.setFill()
-                NSRect(x: line.minX, y: line.minY, width: 3, height: line.height).fill()
-            case .code:
-                colors.code.withAlphaComponent(0.065).setFill()
-                line.fill()
+            case .quote, .code: break
             case .rule:
-                colors.detail.withAlphaComponent(0.3).setFill()
+                colors.line.setFill()
                 NSRect(x: line.minX, y: round(line.midY), width: line.width, height: 1).fill()
             case .bullet(let indent):
                 colors.accent.setFill()
@@ -206,6 +258,7 @@ extension LiveMarkdown {
 
     func handleClick(_ point: NSPoint, in view: WritingView) -> Bool {
         var task: Int?
+        var table: (Int, Int)?
         var caret: Int?
         let hit = NSRect(x: point.x - 1, y: point.y - 1, width: 2, height: 2)
         decorations(in: view, rect: hit) { item, rect, start in
@@ -214,9 +267,16 @@ extension LiveMarkdown {
                 if taskBox(rect, indent: indent, size: view.fontSize + 1).insetBy(dx: -4, dy: -4).contains(point) {
                     task = start
                 }
-            case .photo, .table, .rule: caret = start
+            case .table(let row):
+                let fraction = (point.x - rect.minX) / max(1, rect.width)
+                table = (lines.index(at: start), Int(fraction * CGFloat(row.cells.count)))
+            case .photo, .rule: caret = start
             default: break
             }
+        }
+        if let table, let owner = view.delegate as? Workspace {
+            owner.editTable(line: table.0, column: table.1)
+            return true
         }
         guard let offset = task ?? caret else { return false }
         view.window?.makeFirstResponder(view)

@@ -5,6 +5,18 @@ function installReadingWidth(root,paper,send,position,rebuild) {
   style.id='reader-layout'
   style.textContent=`
   :root {overflow-anchor:none}
+  img[data-picture] {cursor:zoom-in}
+  article :is(th,td):hover {outline:1px solid color-mix(in srgb,var(--accent) 40%,transparent);outline-offset:-1px}
+  .picture-grip {
+    position:fixed;z-index:2147483647;transform:translate(-100%,-100%);
+    border:0;border-radius:7px;background:rgba(0,0,0,.43);color:white;
+    height:22px;min-width:22px;line-height:22px;text-align:center;
+    cursor:ew-resize;padding:0;user-select:none;-webkit-user-select:none;touch-action:none;
+    font:500 11.5px/22px -apple-system,sans-serif;font-variant-numeric:tabular-nums
+  }
+  .picture-grip:empty::after {display:block;content:"";margin:0 auto;transform:rotate(-45deg);
+    width:12px;height:3px;border-top:1.5px solid white;border-bottom:1.5px solid white}
+  .picture-grip:not(:empty) {min-width:68px;background:rgba(0,0,0,.72)}
   :root[data-measure] body>article {
     box-sizing:border-box!important;
     width:100%!important;
@@ -208,7 +220,7 @@ function installReadingWidth(root,paper,send,position,rebuild) {
     grips.push(grip)
   }
   window.addEventListener('keydown',e=>{if(e.key==='Escape'&&drag){finish(true);e.preventDefault()}})
-  window.moyeCancelMeasure=()=>finish(true)
+  window.moyeCancelMeasure=()=>{finish(true);window.moyeCancelPicture?.()}
   window.addEventListener('blur',()=>finish(true))
   window.addEventListener('resize',align)
   new ResizeObserver(align).observe(paper)

@@ -63,11 +63,11 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.0</string>
+	<string>1.3.1</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>6</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>26.0</string>
+	<string>13.0</string>
 	<key>NSDocumentsFolderUsageDescription</key>
 	<string>打开和保存你选择的 Markdown 文稿及其中的本地图片。</string>
 	<key>NSHighResolutionCapable</key>
@@ -76,6 +76,22 @@
 	<string>墨页 · 2026</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/xujipm/Moye/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>CKRBJW+kiHvpF53XSWql4AIbDFAoLhQqtDtaqu1q3K0=</string>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
 		<dict>

@@ -12,13 +12,33 @@ final class LiveMarkdown: NSObject, @preconcurrency NSLayoutManagerDelegate, @pr
     private(set) var enabled = false
     var lines = Lines("") { didSet { needsParse = true } }
     var folder: URL?
+    private(set) var pictureDraft: (line: Int, width: Int, photo: LivePhoto)?
+    func stagePicture(_ photo: LivePhoto, line: Int, width: Int?, view: WritingView) {
+        pictureDraft = width.map { (line, $0, photo) }
+        styled[line] = nil
+        lastVisible = 0..<0
+        update(in: view)
+    }
     let images = NSCache<NSURL, NSImage>()
     var imageGeneration = 0
     var loading = Set<URL>()
     var failedImages = Set<URL>()
     private var needsParse = true
+    private var pendingIndex: Lines?
+    func consumeIndex(for value: String) -> Lines {
+        defer { pendingIndex = nil }
+        if let pendingIndex, pendingIndex.length == (value as NSString).length { return pendingIndex }
+        return Lines(value)
+    }
     private var edited: NSRange?
-    private var blocks = [Int: LiveBlock]()
+    private(set) var blocks = [Int: LiveBlock]()
+    var editingTable: Int? { didSet { if editingTable != oldValue { lastVisible = 0..<0 } } }
+    #if INTEGRATION
+        private(set) var blockParses = 0
+        func blockMapMatches(_ text: NSString) -> Bool {
+            blocks == LiveBlock.parse(text, lines: lines)
+        }
+    #endif
     private var styled = [Int: Row]()
     private var lastActive = 0..<0
     private var lastVisible = 0..<0
@@ -35,10 +55,13 @@ final class LiveMarkdown: NSObject, @preconcurrency NSLayoutManagerDelegate, @pr
     }
 
     func reset(enabled: Bool) {
+        pictureDraft = nil
         self.enabled = enabled
         styled.removeAll()
         blocks.removeAll()
         edited = nil
+        pendingIndex = nil
+        previousLineCount = 0
         needsParse = true
         lastActive = 0..<0
         lastVisible = 0..<0
@@ -59,6 +82,9 @@ final class LiveMarkdown: NSObject, @preconcurrency NSLayoutManagerDelegate, @pr
         range editedRange: NSRange, changeInLength delta: Int
     ) {
         guard editedMask.contains(.editedCharacters) else { return }
+        if pendingIndex == nil { pendingIndex = lines }
+        pendingIndex?.replace(in: textStorage.string as NSString, edited: editedRange, delta: delta)
+        guard enabled else { return }
         var range = editedRange
         if let old = edited {
             range = NSUnionRange(range, NSRange(location: old.location, length: old.length + max(0, delta)))
@@ -94,6 +120,23 @@ final class LiveMarkdown: NSObject, @preconcurrency NSLayoutManagerDelegate, @pr
         return lines.index(at: chars.location)..<(lines.index(at: NSMaxRange(chars)) + 1)
     }
 
+    // The only multi-line structures in LiveBlock are fences and pipe
+    // tables. A change contained in a previously ordinary line can't affect
+    // those spans unless it introduces a structural marker. A changed line
+    // count, a missing cache entry or editing a known block takes the full path.
+    private func needsBlockScan(_ text: NSString, lineDelta: Int) -> Bool {
+        guard lineDelta == 0, let edited, NSMaxRange(edited) <= lines.length else { return true }
+        let i = lines.index(at: edited.location)
+        let range = lines.range(i)
+        guard NSMaxRange(edited) <= NSMaxRange(range), blocks[i] == nil, styled[i]?.kind == .body else {
+            return true
+        }
+        for marker in ["|", "```", "~~~"] {
+            if text.range(of: marker, options: .literal, range: range).location != NSNotFound { return true }
+        }
+        return false
+    }
+
     func update(in view: WritingView, preservingPosition: Bool = false) {
         guard enabled, !updating, !view.hasMarkedText(), let storage = view.textStorage,
             let layout = view.layoutManager, let container = view.textContainer,
@@ -103,7 +146,7 @@ final class LiveMarkdown: NSObject, @preconcurrency NSLayoutManagerDelegate, @pr
         defer { updating = false }
         let width = max(1, floor(container.containerSize.width - 2 * container.lineFragmentPadding))
         let visible = visibleLines(in: view, layout: layout, container: container)
-        let active = activeLines(view.selectedRange())
+        let active = editingTable == nil ? activeLines(view.selectedRange()) : 0..<0
         let text = storage.string as NSString
         let resized = lastWidth != width
         let changed = needsParse || edited != nil
@@ -123,7 +166,12 @@ final class LiveMarkdown: NSObject, @preconcurrency NSLayoutManagerDelegate, @pr
                 styled = shifted
             }
             previousLineCount = lines.count
-            blocks = LiveBlock.parse(text, lines: lines)
+            if needsBlockScan(text, lineDelta: delta) {
+                blocks = LiveBlock.parse(text, lines: lines)
+                #if INTEGRATION
+                    blockParses += 1
+                #endif
+            }
             needsParse = false
         }
         if resized {
@@ -163,7 +211,7 @@ final class LiveMarkdown: NSObject, @preconcurrency NSLayoutManagerDelegate, @pr
             let kind = blocks[i] ?? .body
             let reveal: Bool
             if case .table(let span, _) = kind {
-                reveal = span.overlaps(active)
+                reveal = editingTable != span.lowerBound && span.overlaps(active)
             } else {
                 reveal = active.contains(i)
             }

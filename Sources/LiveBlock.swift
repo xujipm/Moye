@@ -58,7 +58,7 @@ enum LiveBlock: Equatable {
                 source.range(of: "|", options: .literal, range: lines.range(i - 1)).location != NSNotFound
             else { continue }
             let columns = cells(source.substring(with: range))
-            guard !columns.isEmpty, columns.count <= 24,
+            guard !columns.isEmpty, columns.count <= MarkdownTable.maxColumns,
                 columns.allSatisfy({
                     divider.firstMatch(in: $0, range: NSRange(location: 0, length: ($0 as NSString).length)) != nil
                 }), cells(source.substring(with: lines.range(i - 1))).count == columns.count

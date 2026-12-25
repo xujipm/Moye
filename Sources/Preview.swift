@@ -6,12 +6,13 @@ struct Heading: Equatable {
     let level: Int
     let line: Int
     let title: String
+    var embedded = false
     static func decode(_ value: Any?) -> [Heading] {
         (value as? [[String: Any]] ?? []).compactMap { obj in
             guard let level = obj["level"] as? Int, let line = obj["line"] as? Int,
                 let title = obj["title"] as? String
             else { return nil }
-            return Heading(level: level, line: line, title: title)
+            return Heading(level: level, line: line, title: title, embedded: obj["embedded"] as? Bool ?? false)
         }
     }
 }
@@ -43,12 +44,16 @@ enum Asset {
     var onScroll: ((CGFloat, CGFloat) -> Void)?
     var onJump: ((Int) -> Void)?
     var onTask: ((Int) -> Void)?
+    var onTable: ((Int, Int) -> Void)?
+    var onCellFrame: ((String, [CGFloat]) -> Void)?
+    var onPicture: ((Int, Int) -> Void)?
     var onHeadings: (([Heading]) -> Void)?
     var onError: ((Error) -> Void)?
     private(set) var ready = false
     private(set) var rendering = false
     private(set) var outlineOnly = false
     private var requested = 0
+    var openingPin: ReadingMark.Pin?
     private(set) var readingWidth = LayoutPreferences.readingWidth
     private(set) var measuring = false
     func cancelMeasure() -> Bool {
@@ -76,7 +81,7 @@ enum Asset {
         <!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: https:; base-uri 'none'; form-action 'none'">
         <meta name="referrer" content="no-referrer">
-        <style>\(Asset.text("Preview.css"))</style><style id="custom"></style></head>
+        <style>\(Palette.css)\n\(Asset.text("Preview.css"))</style><style id="custom"></style></head>
         <body><article aria-label="实时预览"></article></body></html>
         """
     override init() {
@@ -115,7 +120,7 @@ enum Asset {
     }
     func render(
         _ source: String, palette: Palette, size: CGFloat, sync: Bool, css: String, external: Bool,
-        reload: Bool = false, outlineOnly: Bool = false, after: (() -> Void)? = nil
+        reload: Bool = false, outlineOnly: Bool = false, previewOnly: Bool = false, after: (() -> Void)? = nil
     ) {
         guard ready else { return }
         requested += 1
@@ -133,15 +138,18 @@ enum Asset {
                 } else {
                     self.render(
                         source, palette: palette, size: size, sync: sync, css: css,
-                        external: external, after: after)
+                        external: external, previewOnly: previewOnly, after: after)
                 }
             }
             return
         }
-        let options: [String: Any] = [
+        let fonts = Typography()
+        var options: [String: Any] = [
+            "bodyFont": fonts.body, "codeFont": fonts.code, "previewOnly": previewOnly,
             "folder": folder?.path ?? "", "theme": palette.style, "size": size, "dark": palette.dark, "sync": sync,
             "css": css, "external": external, "reload": reload, "ticket": ticket,
         ]
+        if let openingPin { options["opening"] = [openingPin.line, openingPin.ratio] }
         web.callAsyncJavaScript(
             "return window.moyeUpdate(source,opts)", arguments: ["source": source, "opts": options], in: nil,
             in: .page
@@ -150,6 +158,7 @@ enum Asset {
             self.rendering = false
             switch result {
             case .success(let output):
+                self.openingPin = nil
                 self.onHeadings?(Heading.decode(output))
                 after?()
             case .failure(let error): self.onError?(error)
@@ -161,6 +170,14 @@ enum Asset {
         web.callAsyncJavaScript(
             "window.moyeScroll(line,ratio,force)", arguments: ["line": line, "ratio": ratio, "force": force],
             in: nil, in: .page, completionHandler: nil)
+    }
+    func capturePendingPosition(_ apply: @escaping (ReadingMark.Pin) -> Void) {
+        guard ready, !rendering, !outlineOnly else { return }
+        let ticket = requested
+        web.evaluateJavaScript("window.moyePendingPosition()") { [weak self] value, _ in
+            guard self?.requested == ticket, let pair = value as? [NSNumber], pair.count == 2 else { return }
+            apply(ReadingMark.Pin(line: pair[0].doubleValue, ratio: pair[1].doubleValue))
+        }
     }
     func run(_ code: String, arguments: [String: Any] = [:]) async throws -> Any? {
         try await withCheckedThrowingContinuation { continuation in
@@ -190,11 +207,20 @@ enum Asset {
                 return
             }
             let value = body["value"]
-            if kind == "jump" || kind == "task", body["ticket"] as? Int != owner.requested {
+            if ["jump", "task", "table", "picture", "tableHover", "tableFrame", "copyCode"].contains(kind),
+                body["ticket"] as? Int != owner.requested
+            {
                 replyHandler(nil, nil)
                 return
             }
             switch kind {
+            case "copyCode":
+                guard let text = value as? String else {
+                    replyHandler(false, nil)
+                    return
+                }
+                replyHandler(CodeClipboard.put(text), nil)
+                return
             case "measuring": owner.measuring = value as? Bool ?? false
             case "readingWidth":
                 if let n = value as? Int { owner.setReadingWidth(n, fromWeb: true) }
@@ -204,8 +230,22 @@ enum Asset {
                 }
             case "jump":
                 if let line = value as? Int { owner.onJump?(line) }
+            case "tableFrame", "tableHover":
+                if let array = value as? [NSNumber], array.count <= 10 {
+                    owner.onCellFrame?(kind, array.map { CGFloat($0.doubleValue) })
+                }
             case "task":
                 if let line = value as? Int { owner.onTask?(line) }
+            case "table":
+                if let cell = value as? [Int], cell.count == 2, cell[0] >= 0, cell[1] >= 0 {
+                    owner.onTable?(cell[0], cell[1])
+                }
+            case "picture":
+                if let args = value as? [Int], args.count == 2, args[0] >= 0,
+                    (-1...4096).contains(args[1])
+                {
+                    owner.onPicture?(args[0], args[1])
+                }
             case "link":
                 if let raw = value as? String, let url = URL(string: raw),
                     ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "")

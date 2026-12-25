@@ -8,14 +8,12 @@ import AppKit
     let live: LiveMarkdown
     private var colors: Palette { view.palette }
     private var size: CGFloat { view.fontSize + 1 }
-    private var fixed: NSFont { .monospacedSystemFont(ofSize: size * 0.91, weight: .regular) }
+    private var fixed: NSFont { view.typography.fixed(size * 0.91) }
     private static let heading = try! NSRegularExpression(pattern: #"^ {0,3}(#{1,6})(?:[ \t]+|$)"#)
     private static let quote = try! NSRegularExpression(pattern: #"^ {0,3}(?:>[ \t]?)+"#)
     private static let list = try! NSRegularExpression(
         pattern: #"^([ \t]*)([-+*]|\d+[.)])[ \t]+(?:\[([ xX])\](?:[ \t]+|$))?"#)
     private static let rule = try! NSRegularExpression(pattern: #"^ {0,3}(?:([-*_])(?:[ \t]*\1){2,})[ \t]*$"#)
-    private static let picture = try! NSRegularExpression(
-        pattern: #"^ {0,3}!\[[^\]]*\]\(\s*(<[^>]+>|[^\s]+?)(?:\s+"[^"]*")?\s*\)[ \t]*$"#)
     private static let inlineOptions = AttributedString.MarkdownParsingOptions(
         allowsExtendedAttributes: false, interpretedSyntax: .inlineOnlyPreservingWhitespace,
         failurePolicy: .returnPartiallyParsedIfPossible, appliesSourcePositionAttributes: true)
@@ -49,17 +47,19 @@ import AppKit
         case .code, .fence:
             paragraph.firstLineHeadIndent = 14
             paragraph.headIndent = 14
-            paragraph.tailIndent = -14
+            // Leave the trailing edge free for the transient line-copy control.
+            paragraph.tailIndent = -34
             paragraph.lineSpacing = 5
             block(.code)
-            result.addAttributes([.font: fixed, .foregroundColor: colors.code], range: all)
+            result.addAttributes([.font: fixed, .foregroundColor: colors.text], range: all)
             if kind == .fence {
                 let prefix = text.prefix { $0 == "`" || $0 == "~" || $0 == " " }
                 if active {
                     marker(line, in: result, active: true)
                 } else if prefix.count == text.count {
-                    reserve(10)
+                    reserve(27)
                 } else {
+                    paragraph.minimumLineHeight = max(29, size * 1.55)
                     marker(NSRange(location: 0, length: prefix.utf16.count), in: result, active: false)
                     result.addAttributes(
                         [
@@ -99,17 +99,22 @@ import AppKit
         if let match = Self.heading.firstMatch(in: text, range: line) {
             let level = match.range(at: 1).length
             let scale: [CGFloat] = [1.9, 1.48, 1.27, 1.14, 1.06, 1]
-            font = .systemFont(ofSize: round(size * scale[level - 1]), weight: level < 3 ? .bold : .semibold)
+            font = view.typography.prose(round(size * scale[level - 1]), weight: level < 3 ? .semibold : .medium)
             result.addAttribute(.font, value: font, range: all)
+            result.addAttribute(.foregroundColor, value: colors.title, range: all)
             paragraph.paragraphSpacingBefore = index > 0 ? 9 : 0
             paragraph.paragraphSpacing = 6
             marker(match.range, in: result, active: active)
             offset = match.range.length
         } else if let match = Self.quote.firstMatch(in: text, range: line) {
             result.addAttribute(.foregroundColor, value: colors.detail, range: all)
+            // Keep the same vertical rhythm on entering and leaving the quote.
+            paragraph.paragraphSpacingBefore = round(size * 0.55)
+            paragraph.paragraphSpacing = round(size * 0.22)
             if !active {
                 paragraph.firstLineHeadIndent = 18
                 paragraph.headIndent = 18
+                paragraph.tailIndent = -18
                 block(.quote)
             }
             marker(match.range, in: result, active: active)
@@ -149,13 +154,11 @@ import AppKit
                 result.addAttribute(.foregroundColor, value: colors.accent, range: m.range)
             }
             offset = m.range.length
-        } else if !active, let m = Self.picture.firstMatch(in: text, range: line) {
-            let path = s.substring(with: m.range(at: 1)).trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
-            if let image = LivePhoto(path, folder: live.folder) {
-                let scale = min(width / image.size.width, 440 / image.size.height, 1)
-                let target = NSSize(
-                    width: max(1, floor(image.size.width * scale)), height: max(1, floor(image.size.height * scale))
-                )
+        } else if !active, let ref = PictureReference(text) {
+            let draft = live.pictureDraft.flatMap { $0.line == index ? $0 : nil }
+            if let image = draft?.photo ?? LivePhoto(ref.path, folder: live.folder) {
+                let target = PictureReference.target(
+                    image.size, available: width, preferred: draft?.width ?? ref.width)
                 block(.photo(image, target))
                 reserve(target.height + 10)
             } else {
@@ -170,7 +173,7 @@ import AppKit
         return result
     }
 
-    private func tableCell(_ text: String, font: NSFont, paragraph: NSParagraphStyle) -> NSAttributedString {
+    func tableCell(_ text: String, font: NSFont, paragraph: NSParagraphStyle) -> NSAttributedString {
         let source = NSMutableAttributedString(
             string: text, attributes: [.font: font, .paragraphStyle: paragraph, .foregroundColor: colors.text])
         inline(text, into: source, offset: 0, font: font, active: false)
@@ -232,7 +235,7 @@ import AppKit
             let intent = run.inlinePresentationIntent ?? []
             if intent.contains(.stronglyEmphasized) {
                 result.addAttribute(
-                    .font, value: NSFont.systemFont(ofSize: font.pointSize, weight: .bold), range: range)
+                    .font, value: view.typography.prose(font.pointSize, weight: .bold), range: range)
             }
             if intent.contains(.emphasized) { result.addAttribute(.obliqueness, value: 0.18, range: range) }
             if intent.contains(.strikethrough) {
@@ -242,7 +245,7 @@ import AppKit
                 result.addAttributes(
                     [
                         .font: fixed, .foregroundColor: colors.code,
-                        .backgroundColor: colors.code.withAlphaComponent(0.09),
+                        .backgroundColor: colors.inline,
                     ], range: range)
             }
             if run.link != nil || run.imageURL != nil {

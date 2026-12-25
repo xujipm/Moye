@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "bundle": "esbuild Web/render.js --bundle --minify --target=safari17 --outfile=Vendor/render.min.js --legal-comments=none && node Tools/licenses.mjs",
+    "bundle": "esbuild Web/render.js --bundle --minify --target=safari16 --outfile=Vendor/render.min.js --legal-comments=none && node Tools/licenses.mjs",
     "test": "node --test Tests/render.test.mjs"
   },
   "dependencies": {

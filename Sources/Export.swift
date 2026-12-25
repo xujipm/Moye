@@ -16,14 +16,14 @@ extension Workspace {
     }
     func storeImage(_ data: Data, _ ext: String) {
         guard data.count <= 16 * 1024 * 1024 else {
-            notice("图片过大", "请选择小于 16 MB 的图片。")
+            notice("图片超过 16 MB", "请先缩小图片，或换一张再试。")
             return
         }
         guard let doc else { return }
         guard let url = doc.fileURL else {
             let alert = NSAlert()
-            alert.messageText = "先保存文稿，再插入图片"
-            alert.informativeText = "图片将放到文稿旁的 images 文件夹，移动文稿时请一并带上这个文件夹。"
+            alert.messageText = "插入图片前，先保存文稿"
+            alert.informativeText = "图片会放在文稿旁的 images 文件夹里。另存为时，文中的本地图片也会一同复制。"
             alert.addButton(withTitle: "保存文稿…")
             alert.addButton(withTitle: "取消")
             alert.beginSheetModal(for: window!) { [weak self] response in

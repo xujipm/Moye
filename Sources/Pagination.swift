@@ -79,7 +79,6 @@ import WebKit
         let css = """
             <style>
             :root { --size:14.66667px!important; font-size:11pt!important;background:white!important; color-scheme:light!important }
-            :root:not([data-theme="paper"]) { --body:"Helvetica Neue","Hiragino Sans GB",sans-serif }
             body,html {padding:0!important;margin:0!important}
             article { padding:0!important; max-width:none!important; margin:0!important }
             .table-wrap {overflow:visible!important}

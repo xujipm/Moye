@@ -36,7 +36,7 @@ struct TextFile {
 
 struct Lines {
     private(set) var starts = [0]
-    let length: Int
+    private(set) var length: Int
     var count: Int { starts.count }
     var usesViewport: Bool { length > 30000 || count > 800 }
     init(_ s: String) {
@@ -46,6 +46,31 @@ struct Lines {
             if unit == 10 { starts.append(position) }
         }
         length = position
+    }
+    /// TextKit supplies a UTF-16 range in the *new* buffer. Only scan that
+    /// fragment. A line start belongs to the preceding newline, including
+    /// when a selection ends just before the first character of a line.
+    mutating func replace(in value: NSString, edited: NSRange, delta: Int) {
+        let oldSize = edited.length - delta
+        guard edited.location >= 0, edited.location <= value.length, oldSize >= 0,
+            edited.length <= value.length - edited.location, length + delta == value.length
+        else {
+            self = Lines(value as String)
+            return
+        }
+        let lower = index(at: edited.location) + 1
+        let upper = index(at: edited.location + oldSize) + 1
+        var inserted = [Int]()
+        for i in edited.location..<NSMaxRange(edited) where value.character(at: i) == 10 {
+            inserted.append(i + 1)
+        }
+        if delta != 0 {
+            for i in upper..<starts.count { starts[i] += delta }
+        }
+        if upper != lower || !inserted.isEmpty {
+            starts.replaceSubrange(lower..<upper, with: inserted)
+        }
+        length = value.length
     }
     func index(at offset: Int) -> Int {
         var lo = 0
@@ -183,7 +208,7 @@ enum LocalFiles {
     static func resolve(_ raw: String, in folder: URL, extensions: Set<String>) -> URL? {
         guard let path = raw.removingPercentEncoding, !path.hasPrefix("/"), !path.contains(":"),
             !path.contains("\0"),
-            !path.split(separator: "/").contains(where: { $0.first == "." })
+            !path.split(separator: "/").contains(where: { $0.first == "." && $0 != "." })
         else { return nil }
         let root = folder.standardizedFileURL.resolvingSymlinksInPath()
         let url = root.appendingPathComponent(path).standardizedFileURL.resolvingSymlinksInPath()

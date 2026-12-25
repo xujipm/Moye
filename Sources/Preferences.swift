@@ -5,6 +5,8 @@ enum Prefs {
     static func register() {
         defaults.register(defaults: LayoutPreferences.initial)
         defaults.register(defaults: [
+            "rememberReading": true,
+            "toolbarMode": "elegant", "bodyFont": "auto", "codeFont": "auto",
             "theme": "jade", "mode": "system", "size": 16, "mono": true, "sync": true, "remote": false, "css": "",
 
         ])
@@ -12,6 +14,9 @@ enum Prefs {
     static var size: CGFloat { CGFloat(max(11, min(32, defaults.integer(forKey: "size")))) }
     static var mode: String { defaults.string(forKey: "mode") ?? "system" }
     static var theme: String { defaults.string(forKey: "theme") ?? "jade" }
+    static var bodyFont: String { defaults.string(forKey: "bodyFont") ?? "auto" }
+    static var codeFont: String { defaults.string(forKey: "codeFont") ?? "auto" }
+    static var elegant: Bool { defaults.string(forKey: "toolbarMode") != "quick" }
     static var sync: Bool { defaults.bool(forKey: "sync") }
     static var mono: Bool { defaults.bool(forKey: "mono") }
     static var remote: Bool { defaults.bool(forKey: "remote") }
@@ -26,7 +31,15 @@ enum Prefs {
     @MainActor static func set(_ key: String, _ value: Any) {
         defaults.set(value, forKey: key)
         if key == "mode" { appearance() }
-        for window in NSApp.windows { (window.windowController as? Workspace)?.restyle() }
+        for window in NSApp.windows {
+            if let guide = window.windowController as? ShortcutGuide {
+                guide.restyle()
+                continue
+            }
+            guard let w = window.windowController as? Workspace else { continue }
+            if key == "toolbarMode" { w.installToolbar() } else { w.restyle() }
+        }
+        (NSApp.delegate as? ApplicationDelegate)?.preferences?.sync()
     }
 }
 

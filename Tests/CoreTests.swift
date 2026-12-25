@@ -37,6 +37,27 @@ import Foundation
         check(edited("## 旧标题", .header(1)) == "# 旧标题", "header")
         check(edited("一\n二\n", .prefix("1. "), 0, 4) == "1. 一\n2. 二\n", "multiline")
         check(edited("中文", .link, 0, 2) == "[中文](https://)", "link")
+        var buffer = "🌊\n\n中文\n海边\n"
+        var index = Lines(buffer)
+        var seed = UInt32(46)
+        func random(_ n: Int) -> Int {
+            seed = 1_664_525 &* seed &+ 1_013_904_223
+            return Int(seed) % n
+        }
+        let inserts = ["", "\n", "\n\n", "🌊", "中\n国", "\t", "📖\n", "a", "e\u{301}"]
+        for _ in 0..<700 {
+            let start = buffer.index(buffer.startIndex, offsetBy: random(buffer.count + 1))
+            let end = buffer.index(start, offsetBy: random(buffer[start...].count + 1))
+            let range = NSRange(start..<end, in: buffer)
+            let insertion = inserts[random(inserts.count)]
+            buffer.replaceSubrange(start..<end, with: insertion)
+            let size = insertion.utf16.count
+            index.replace(
+                in: buffer as NSString, edited: NSRange(location: range.location, length: size),
+                delta: size - range.length)
+            precondition(index.starts == Lines(buffer).starts && index.length == buffer.utf16.count)
+        }
+        check(index.starts.first == 0, "700 incremental edits match full UTF-16 scans")
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }

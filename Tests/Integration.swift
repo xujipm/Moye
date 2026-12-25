@@ -42,6 +42,12 @@ import WebKit
     }
     static func run() async {
         do {
+            if let stage = ProcessInfo.processInfo.environment["MOYE_HISTORY_TEST"] {
+                try await verifyHistory(stage)
+                print("HISTORY", stage, count, "FAILED", failures)
+                fflush(stdout)
+                exit(failures == 0 ? 0 : 1)
+            }
             if let stage = ProcessInfo.processInfo.environment["MOYE_LAYOUT_TEST"] {
                 try await verifyLayout(stage)
                 print("LAYOUT", stage, count, "FAILED", failures)
@@ -61,6 +67,23 @@ import WebKit
             try fm.copyItem(at: Asset.url("海边手记.md"), to: url)
             try fm.copyItem(at: Asset.url("coast.png"), to: dir.appendingPathComponent("coast.png"))
             let docs = NSDocumentController.shared
+            if ProcessInfo.processInfo.environment["MOYE_WIDGET_TEST"] != "1" {
+                try await verifyIteration(dir)
+                if ProcessInfo.processInfo.environment["MOYE_ITER_TEST"] == "1" {
+                    print("TOTAL", count, "FAILED", failures)
+                    fflush(stdout)
+                    exit(failures == 0 ? 0 : 1)
+                }
+            }
+            verifyUpdateMenu()
+            try await verifyTable(dir)
+            try await verifyPictures(dir)
+            try await verifyBlockUpdates(dir)
+            if ProcessInfo.processInfo.environment["MOYE_WIDGET_TEST"] == "1" {
+                print("WIDGETS", count, "FAILED", failures)
+                fflush(stdout)
+                exit(failures == 0 ? 0 : 1)
+            }
             let doc =
                 try docs.makeDocument(withContentsOf: url, ofType: "net.daringfireball.markdown") as! MoyeDocument
             docs.addDocument(doc)
@@ -304,13 +327,33 @@ import WebKit
             check(zip(positions, positions.dropFirst()).allSatisfy { $0 < $1 }, "continuous scroll forward")
             w.scroll.contentView.scroll(to: .zero)
             await pause()
-            print("WebKit visibility", try await p.run("return document.visibilityState") as Any)
+            w.window?.orderFrontRegardless()
+            await pause(180)
+            for _ in 0..<12 {
+                if try await p.run("return document.hidden") as? Bool == false { break }
+                await pause(80)
+            }
+            let occluded = try await p.run("return document.hidden") as? Bool == true
+            print("WebKit visibility", occluded ? "hidden" : "visible")
             _ = try await p.run("window.scrollTo(0,document.body.scrollHeight);return true")
+            if occluded {
+                // AppKit may keep test windows behind a full-screen Space.
+                // WebKit then defers scroll events until focus returns.
+                _ = try await p.run("window.dispatchEvent(new Event('focus'));return true")
+            }
             for _ in 0..<15 {
                 if w.scroll.contentView.bounds.minY > editor.bounds.height * 0.80 { break }
                 await pause(60)
             }
             check(w.scroll.contentView.bounds.minY > editor.bounds.height * 0.80, "preview to editor scroll")
+            // Refocus in the same JS turn as the movement, before WebKit can
+            // emit a scroll event. The recovered position must work both ways.
+            _ = try await p.run("scrollTo(0,0); window.dispatchEvent(new Event('focus'));return scrollY")
+            for _ in 0..<15 {
+                if w.scroll.contentView.bounds.minY < 2 { break }
+                await pause(60)
+            }
+            check(w.scroll.contentView.bounds.minY < 2, "refocusing reconciles an undelivered web scroll")
             let pdf2 = dir.appendingPathComponent("multi.pdf")
             try await w.export(to: pdf2, pdf: true)
             let longPDF = PDFDocument(url: pdf2)
@@ -404,7 +447,9 @@ import WebKit
                 win.setMode(3)
                 await pause(140)
                 check(win.writer.live.enabled && win.headings == originalHeadings, "report outline in instant mode")
-                check(try report.file.encode() == bytes && !report.isDocumentEdited, "instant report byte round trip")
+                check(
+                    try report.file.encode() == bytes && !report.isDocumentEdited,
+                    "instant report byte round trip")
                 win.setMode(1)
                 check(win.writer.string == report.file.text, "return from instant report to split source")
                 report.close()

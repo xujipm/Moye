@@ -2,6 +2,26 @@ import AppKit
 
 @MainActor final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     let docs = NSDocumentController.shared
+    let updates = AppUpdates()
+    var preferences: AppearanceSettings?
+    @objc func showPreferences(_ sender: Any?) {
+        if preferences == nil { preferences = AppearanceSettings() }
+        preferences?.sync()
+        preferences?.showWindow(nil)
+        preferences?.window?.makeKeyAndOrderFront(nil)
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        for window in NSApp.windows { (window.windowController as? Workspace)?.savePosition() }
+        DocumentVersions.finishWrites()
+    }
+    @objc func toggleLocalVersions(_ item: NSMenuItem) {
+        Prefs.defaults.set(!DocumentVersions.enabled, forKey: DocumentVersions.preference)
+        item.state = DocumentVersions.enabled ? .on : .off
+    }
+    @objc func toggleRememberReading(_ item: NSMenuItem) {
+        Prefs.defaults.set(!ReadingHistory.enabled, forKey: "rememberReading")
+        item.state = ReadingHistory.enabled ? .on : .off
+    }
     func applicationWillFinishLaunching(_ notification: Notification) {
         Prefs.register()
         Prefs.appearance()
@@ -20,13 +40,18 @@ import AppKit
         #endif
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.activate(ignoringOtherApps: true)
         #if INTEGRATION
+            if ProcessInfo.processInfo.environment["MOYE_TEST_FOREGROUND"] == "1" {
+                NSApp.activate(ignoringOtherApps: true)
+            }
             if ProcessInfo.processInfo.environment["MOYE_TEST_RUN"] == "1" {
                 Task { await Integration.run() }
             } else {
                 exit(0)
             }
+        #else
+            NSApp.activate(ignoringOtherApps: true)
+            updates.controller.startUpdater()
         #endif
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -37,17 +62,23 @@ import AppKit
         return true
     }
     @objc func openSample() {
+        openExample("海边手记.md", resources: ["coast.png"])
+    }
+    @objc func openTypeSample() {
+        openExample("潮汐札记.md", resources: [])
+    }
+    private func openExample(_ filename: String, resources: [String]) {
         do {
             let fm = FileManager.default
             let folder = try fm.url(
                 for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
             ).appendingPathComponent("Moye/示例", isDirectory: true)
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-            for name in ["海边手记.md", "coast.png"] {
+            for name in [filename] + resources {
                 let dest = folder.appendingPathComponent(name)
                 if !fm.fileExists(atPath: dest.path) { try fm.copyItem(at: Asset.url(name), to: dest) }
             }
-            docs.openDocument(withContentsOf: folder.appendingPathComponent("海边手记.md"), display: true) {
+            docs.openDocument(withContentsOf: folder.appendingPathComponent(filename), display: true) {
                 doc, _, error in
                 if let error { NSApp.presentError(error) }
                 if doc != nil { Prefs.defaults.set(true, forKey: "welcomed") }
@@ -59,37 +90,24 @@ import AppKit
     }
     @objc func about() {
         NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationName: "墨页", .credits: NSAttributedString(string: "为 Mac 打造的 Markdown 编辑器"),
+            .applicationName: "墨页", .credits: NSAttributedString(string: "一页素纸，写下所想。"),
         ])
     }
     @objc func license() { NSWorkspace.shared.open(Asset.url("第三方许可.txt")) }
+    var guide: ShortcutGuide?
     @objc func shortcuts() {
-        let alert = NSAlert()
-        alert.messageText = "墨页 · 快捷键"
-        alert.informativeText = """
-            ⌘N  新建文稿　　　  ⌘O  打开文稿
-            ⌘S  保存　　　　　  ⇧⌘S  另存为
-            ⌘1  仅编辑　　　　  ⌘2  双栏
-            ⌘3  仅预览　　　　  ⌘4  即时渲染
-            ⌥⌘O  切换大纲　　  ⌥⌘S  同步滚动
-            ⌥⌘T  切换工具栏　   ⌥⌘/  切换状态栏
-            ⌥⌘[  收窄正文　　   ⌥⌘]  加宽正文
-            ⌘B  粗体　　　　　  ⌘I  斜体　　　  ⌘K  链接
-            ⌃⌘1–6  设置标题　   ⌃⌘0  恢复正文
-            ⇧⌘L  任务列表　　   ⇧⌘T  插入表格
-            ⌘F  查找　　　　　  ⌥⌘F  替换
-            ⇧⌘P  导出 PDF　　  ⇧⌘H  导出 HTML
-
-            拖动中线调整分栏，拖动预览正文两侧调整行宽。
-            松手自动保存，Esc 取消拖动，双击边界复位。
-            已保存的文稿支持粘贴图片，图片存入同级 images 目录。
-            """
-        alert.runModal()
+        if guide == nil { guide = ShortcutGuide() }
+        guide?.restyle()
+        guide?.showWindow(nil)
+        guide?.window?.makeKeyAndOrderFront(nil)
     }
     func buildMenu() -> NSMenu {
         let main = NSMenu()
         let app = main.sub("墨页")
         app.command("关于墨页", #selector(about), target: self)
+        app.command("设置…", #selector(showPreferences(_:)), ",", target: self)
+        app.divider()
+        updates.addItems(to: app)
         app.divider()
         let services = app.sub("服务")
         NSApp.servicesMenu = services
@@ -110,6 +128,14 @@ import AppKit
         file.command("另存为…", #selector(NSDocument.saveAs(_:)), "s", [.command, .shift])
         file.command("恢复到上次保存", #selector(NSDocument.revertToSaved(_:)))
         file.divider()
+        file.command("创建本地快照", #selector(Workspace.createSnapshot))
+        file.command("版本历史", #selector(Workspace.showVersions))
+        file.command("自动保留本地版本", #selector(toggleLocalVersions(_:)), target: self).state =
+            DocumentVersions.enabled ? .on : .off
+        file.divider()
+        let images = file.sub("图片资源")
+        images.delegate = self
+        file.divider()
         Workspace.outputs(file)
         let edit = main.sub("编辑")
         edit.command("撤销", Selector(("undo:")), "z")
@@ -117,7 +143,10 @@ import AppKit
         edit.divider()
         edit.command("剪切", #selector(NSText.cut(_:)), "x")
         edit.command("复制", #selector(NSText.copy(_:)), "c")
+        edit.command("复制当前代码行", #selector(Workspace.copySourceCode(_:)), "c", [.command, .option], tag: 0)
+        edit.command("复制整个代码块", #selector(Workspace.copySourceCode(_:)), "c", [.command, .shift, .option], tag: 1)
         edit.command("粘贴", #selector(NSText.paste(_:)), "v")
+        edit.command("粘贴为纯文本", #selector(NSTextView.pasteAsPlainText(_:)), "v", [.command, .shift])
         edit.command("删除", #selector(NSText.delete(_:)))
         edit.command("全选", #selector(NSText.selectAll(_:)), "a")
         edit.divider()
@@ -147,8 +176,11 @@ import AppKit
         }
         view.divider()
         view.command("文稿大纲", #selector(Workspace.toggleOutline), "o", [.command, .option])
+        Workspace.toolbarModeMenu(view.sub("工具栏模式"))
         Workspace.addLayoutItems(to: view)
         view.command("同步滚动", #selector(Workspace.toggleSync), "s", [.command, .option])
+        view.command("记住每篇文稿的阅读位置", #selector(toggleRememberReading(_:)), target: self).state =
+            ReadingHistory.enabled ? .on : .off
         view.command("刷新预览", #selector(Workspace.refresh), "r")
         view.divider()
         Workspace.themes(view.sub("外观与排版"))
@@ -160,7 +192,9 @@ import AppKit
         window.command("全部置于顶层", #selector(NSApplication.arrangeInFront(_:)))
         NSApp.windowsMenu = window
         let help = main.sub("帮助")
-        help.command("打开示例文稿", #selector(openSample), target: self)
+        help.command("海边手记 · 写作示例", #selector(openSample), target: self)
+        help.command("潮汐札记 · 排版示例", #selector(openTypeSample), target: self)
+        help.divider()
         help.command("快捷键", #selector(shortcuts), "/", [.command, .shift], target: self)
         help.command("第三方许可", #selector(license), target: self)
         NSApp.helpMenu = help
@@ -170,6 +204,14 @@ import AppKit
 extension ApplicationDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if menu.title == "图片资源" {
+            if let workspace = (docs.currentDocument as? MoyeDocument)?.workspace {
+                workspace.populateImages(menu)
+            } else {
+                menu.addItem(withTitle: "打开文稿后可查看图片", action: nil, keyEquivalent: "")
+            }
+            return
+        }
         for url in docs.recentDocumentURLs {
             let item = menu.command(url.lastPathComponent, #selector(openRecent(_:)), target: self)
             item.representedObject = url

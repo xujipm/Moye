@@ -30,6 +30,24 @@ extension Integration {
             w.scroll.contentView.bounds.minY / max(1, w.writer.bounds.height - w.scroll.contentSize.height)
         check(progress > 0.5 && progress < 0.7, "return from preview at the section being read")
         check(w.writer.selectedRange() == caret, "mode switch preserves selection")
+        w.setMode(2)
+        await pause()
+        // Change position immediately before switching, with no dependency on
+        // WebKit's next display frame or whether this test window is visible.
+        let pending =
+            try await p.run(
+                """
+                window.scrollTo(0,(document.documentElement.scrollHeight-innerHeight)*0.36)
+                return window.moyePendingPosition()?.[1] ?? -1
+                """) as? Double ?? -1
+        check(abs(pending - 0.36) < 0.01, "measure an undelivered preview scroll before resize")
+        w.setMode(1)
+        await pause(300)
+        let updated =
+            w.scroll.contentView.bounds.minY / max(1, w.writer.bounds.height - w.scroll.contentSize.height)
+        check(
+            abs(updated - 0.36) < 0.05 && w.writer.selectedRange() == caret,
+            "immediate preview switch preserves paragraph and selection \(updated)")
         w.setMode(0)
         w.scroll.contentView.scroll(to: NSPoint(x: 0, y: w.writer.bounds.height * 0.33))
         await pause()
@@ -44,7 +62,12 @@ extension Integration {
     }
 
     static func verifyLayout(_ stage: String) async throws {
-        if stage == "write" { LayoutPreferences.reset() }
+        if stage == "write" {
+            LayoutPreferences.reset()
+            for key in ["theme", "bodyFont", "codeFont", "toolbarMode", "mono", "size"] {
+                Prefs.defaults.removeObject(forKey: key)
+            }
+        }
         let doc = MoyeDocument()
         let paragraph = String(repeating: "拖动边缘调整行宽，尽量保持原来的阅读位置。", count: 19)
         let text = (1...18).map { "## 第 \($0) 节\n\n\(paragraph)\n\n" }.joined()
@@ -284,6 +307,14 @@ extension Integration {
                 next.mode == 2 && !next.sidebar.isHidden && !next.statusShown && next.preview.readingWidth == 560,
                 "new window inherits settings")
             second.close()
+            Prefs.set("toolbarMode", "quick")
+            Prefs.set("bodyFont", "Songti SC")
+            Prefs.set("codeFont", "Monaco")
+            Prefs.set("theme", "paper")
+            Prefs.set("size", 17)
+            check(
+                !Prefs.elegant && !LayoutPreferences.showToolbar && window.toolbar?.isVisible == false,
+                "hidden toolbar and toolbar preference independent before relaunch")
             Prefs.defaults.synchronize()
         } else {
             // Hidden toolbars construct their controls lazily. Check the visible content
@@ -292,11 +323,29 @@ extension Integration {
             check(w.status.isHidden && w.statusRule.isHidden && !w.statusShown, "status hidden after relaunch")
             check(w.window?.toolbar?.isVisible == false, "toolbar hidden after relaunch")
             check(
+                !Prefs.elegant && Prefs.theme == "paper" && Prefs.bodyFont == "Songti SC"
+                    && Prefs.codeFont == "Monaco" && Prefs.size == 17,
+                "theme, fonts, size and toolbar remembered after relaunch")
+            check(
+                w.writer.typography.body == "Songti SC" && w.writer.typography.code == "Monaco",
+                "remembered fonts applied to writer after relaunch")
+            check(
                 !w.sidebar.isHidden && w.sidebar.frame.width == 260, "outline width and visibility after relaunch")
             check(try await measured() == 560, "reading width after relaunch")
             w.toggleTools()
             await pause()
             check(w.modeControl?.selectedIndex == 2, "toolbar shows restored mode")
+            check(
+                w.modeControl?.controlRepresentation == .expanded && w.caption?.centered == false,
+                "quick toolbar shown after relaunch")
+            for key in ["theme", "bodyFont", "codeFont", "toolbarMode", "size"] {
+                Prefs.defaults.removeObject(forKey: key)
+            }
+            w.installToolbar()
+            w.restyle()
+            check(
+                w.modeControl?.controlRepresentation == .collapsed && w.caption?.centered == true,
+                "return to elegant mode")
             w.setMode(3)
             check(
                 w.instantWidth == 648 && w.writer.textContainer!.containerSize.width == 648,
@@ -334,7 +383,8 @@ extension Integration {
                 "reset widths")
             Prefs.defaults.synchronize()
         }
-        check(try doc.file.encode() == bytes && !doc.isDocumentEdited, "layout leaves Markdown untouched")
+        check(try doc.file.encode() == bytes && w.writer.string == text, "layout leaves Markdown untouched")
+        check(!doc.isDocumentEdited, "layout keeps document clean")
         doc.close()
     }
 }
