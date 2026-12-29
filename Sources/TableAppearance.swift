@@ -41,10 +41,9 @@ struct CellSpot {
     }
 }
 
-@MainActor final class TableAction: NSButton {
+@MainActor final class TableAction: InkButton {
     var colors = Palette(dark: false, style: "jade")
     var selected = false { didSet { needsDisplay = true } }
-    var hovered = false { didSet { needsDisplay = true } }
     let icon: String
     let edge: Bool
     init(_ label: String, _ icon: String, action: Int, edge: Bool = false) {
@@ -58,17 +57,11 @@ struct CellSpot {
         setButtonType(.momentaryChange)
         isBordered = false
         refusesFirstResponder = true
-        addTrackingArea(
-            NSTrackingArea(
-                rect: .zero, options: [.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect], owner: self,
-                userInfo: nil))
     }
     required init?(coder: NSCoder) { fatalError() }
-    override func mouseEntered(with event: NSEvent) { hovered = true }
-    override func mouseExited(with event: NSEvent) { hovered = false }
     override func draw(_ dirtyRect: NSRect) {
         let accent = colors.accent
-        let active = hovered || isHighlighted
+        let active = isEnabled && (hovering || isHighlighted)
         if edge {
             let frame = NSBezierPath(ovalIn: bounds.insetBy(dx: 1.5, dy: 1.5))
             (active ? accent : colors.preview).setFill()
@@ -116,9 +109,10 @@ struct CellSpot {
 @MainActor final class TableBubble: NSView {
     var colors = Palette(dark: false, style: "jade")
     var field = false
+    var radius: CGFloat { field ? min(6, colors.theme.radius.field) : colors.theme.radius.field + 3 }
     override func draw(_ dirtyRect: NSRect) {
         let shape = NSBezierPath(
-            roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: field ? 5 : 10, yRadius: field ? 5 : 10)
+            roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: radius, yRadius: radius)
         colors.preview.setFill()
         shape.fill()
         if field {

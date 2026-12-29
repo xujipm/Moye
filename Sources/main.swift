@@ -10,7 +10,12 @@ import AppKit
         preferences?.showWindow(nil)
         preferences?.window?.makeKeyAndOrderFront(nil)
     }
+    func applicationDidBecomeActive(_ notification: Notification) { MusicPulse.shared.refresh() }
+    // Switching to a player leaves any visible manuscript's tap uninterrupted.
+    func applicationDidHide(_ notification: Notification) { MusicPulse.shared.stop() }
+    func applicationDidUnhide(_ notification: Notification) { MusicPulse.shared.refresh() }
     func applicationWillTerminate(_ notification: Notification) {
+        MusicPulse.shared.stop()
         for window in NSApp.windows { (window.windowController as? Workspace)?.savePosition() }
         DocumentVersions.finishWrites()
     }
@@ -22,18 +27,49 @@ import AppKit
         Prefs.defaults.set(!ReadingHistory.enabled, forKey: "rememberReading")
         item.state = ReadingHistory.enabled ? .on : .off
     }
+    private var voiceOverChange: NSKeyValueObservation?
     func applicationWillFinishLaunching(_ notification: Notification) {
         Prefs.register()
         Prefs.appearance()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(accessibilityChanged(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        voiceOverChange = NSWorkspace.shared.observe(\.isVoiceOverEnabled) { _, _ in
+            Task { @MainActor in
+                for window in NSApp.windows {
+                    (window.windowController as? Workspace)?.scrollStyleChanged()
+                }
+            }
+        }
         NSApp.mainMenu = buildMenu()
-        docs.autosavingDelay = 12
+        #if INTEGRATION
+            // Long-running fixtures verify explicit saves and undo boundaries.
+            docs.autosavingDelay = 3600
+        #else
+            docs.autosavingDelay = 12
+        #endif
+    }
+    @objc private func accessibilityChanged(_ note: Notification) {
+        for window in NSApp.windows {
+            guard let w = window.windowController as? Workspace else { continue }
+            w.refreshPointers()
+            w.chapterStrip.arrange()
+            w.chapterStrip.panel?.refreshAppearance(in: w)
+            w.motionPreferenceChanged()
+            w.refreshVisibleHeadings()
+            for edge in [w.outlineDivider, w.divider, w.instantLeft, w.instantRight] { edge.needsDisplay = true }
+            w.sidebar.needsDisplay = true
+            w.writer.setNeedsDisplay(w.writer.visibleRect)
+        }
+        MusicPulse.shared.refresh()
+        preferences?.refreshColors()
     }
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
         #if INTEGRATION
             return false
         #else
             if !Prefs.defaults.bool(forKey: "welcomed") {
-                openSample()
+                if Prefs.theme == "ink" { openInkSample() } else { openSample() }
                 return false
             }
             return true
@@ -41,9 +77,6 @@ import AppKit
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if INTEGRATION
-            if ProcessInfo.processInfo.environment["MOYE_TEST_FOREGROUND"] == "1" {
-                NSApp.activate(ignoringOtherApps: true)
-            }
             if ProcessInfo.processInfo.environment["MOYE_TEST_RUN"] == "1" {
                 Task { await Integration.run() }
             } else {
@@ -66,6 +99,9 @@ import AppKit
     }
     @objc func openTypeSample() {
         openExample("潮汐札记.md", resources: [])
+    }
+    @objc func openInkSample() {
+        openExample("湖上小记.md", resources: [])
     }
     private func openExample(_ filename: String, resources: [String]) {
         do {
@@ -119,6 +155,7 @@ import AppKit
         app.command("退出墨页", #selector(NSApplication.terminate(_:)), "q")
         let file = main.sub("文件")
         file.command("新建", #selector(NSDocumentController.newDocument(_:)), "n", target: docs)
+        file.command("新建标签页", #selector(Workspace.newTab(_:)), "t")
         file.command("打开…", #selector(NSDocumentController.openDocument(_:)), "o", target: docs)
         let recent = file.sub("打开最近使用")
         recent.delegate = self
@@ -175,7 +212,8 @@ import AppKit
             view.command(label, #selector(Workspace.viewMenu(_:)), String(i + 1), tag: i)
         }
         view.divider()
-        view.command("文稿大纲", #selector(Workspace.toggleOutline), "o", [.command, .option])
+        view.command("文稿目录", #selector(Workspace.toggleOutline), "o", [.command, .option])
+        view.command("前往章节…", #selector(Workspace.showChapters), "j", [.command, .option])
         Workspace.toolbarModeMenu(view.sub("工具栏模式"))
         Workspace.addLayoutItems(to: view)
         view.command("同步滚动", #selector(Workspace.toggleSync), "s", [.command, .option])
@@ -188,10 +226,14 @@ import AppKit
         let window = main.sub("窗口")
         window.command("最小化", #selector(NSWindow.performMiniaturize(_:)), "m")
         window.command("缩放", #selector(NSWindow.performZoom(_:)))
+        window.command("上一个标签页", #selector(NSWindow.selectPreviousTab(_:)), "[", [.command, .shift])
+        window.command("下一个标签页", #selector(NSWindow.selectNextTab(_:)), "]", [.command, .shift])
+        window.command("将标签页移到新窗口", #selector(NSWindow.moveTabToNewWindow(_:)))
         window.command("合并所有窗口", #selector(NSWindow.mergeAllWindows(_:)))
         window.command("全部置于顶层", #selector(NSApplication.arrangeInFront(_:)))
         NSApp.windowsMenu = window
         let help = main.sub("帮助")
+        help.command("湖上小记 · 松烟示例", #selector(openInkSample), target: self)
         help.command("海边手记 · 写作示例", #selector(openSample), target: self)
         help.command("潮汐札记 · 排版示例", #selector(openTypeSample), target: self)
         help.divider()
@@ -230,8 +272,14 @@ extension ApplicationDelegate: NSMenuDelegate {
 }
 MainActor.assumeIsolated {
     let app = NSApplication.shared
+    #if INTEGRATION
+        // A test must never activate, even when AppKit orders a document window.
+        if app.activationPolicy() != .prohibited { app.setActivationPolicy(.prohibited) }
+        guard app.activationPolicy() == .prohibited && !app.isActive else { exit(2) }
+    #else
+        app.setActivationPolicy(.regular)
+    #endif
     let appDelegate = ApplicationDelegate()
-    app.setActivationPolicy(.regular)
     app.delegate = appDelegate
     withExtendedLifetime(appDelegate) { app.run() }
 }

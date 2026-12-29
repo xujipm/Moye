@@ -64,7 +64,8 @@ extension Integration {
     static func verifyLayout(_ stage: String) async throws {
         if stage == "write" {
             LayoutPreferences.reset()
-            for key in ["theme", "bodyFont", "codeFont", "toolbarMode", "mono", "size"] {
+            let extra = PageTheme.allCases.map(\.lineKey) + ["showIllustration"]
+            for key in ["theme", "bodyFont", "codeFont", "toolbarMode", "mono", "size", "inkCursor"] + extra {
                 Prefs.defaults.removeObject(forKey: key)
             }
         }
@@ -198,6 +199,20 @@ extension Integration {
                     return Math.abs((160-box.top)/box.height-0.5)<0.02
                     """) as? Bool
             check(anchorOK == true, "reading width retains progress within a long paragraph")
+            for (key, value) in [
+                ("theme", "mono"), (PageTheme.mono.lineKey, "open"), ("theme", "paper"),
+                (PageTheme.paper.lineKey, "compact"), ("theme", "ink"),
+            ] {
+                Prefs.set(key, value)
+                await pause(160)
+                let section =
+                    try await p.run(
+                        """
+                        const box=document.querySelectorAll('article>p')[8].getBoundingClientRect()
+                        return (160-box.top)/box.height
+                        """) as? Double ?? -1
+                check(abs(section - 0.5) < 0.025, "theme reflow \(key) \(value) retains paragraph \(section)")
+            }
             p.setReadingWidth(start)
             _ = try await p.run("scrollTo(0,0);return true")
             await pause()
@@ -215,12 +230,18 @@ extension Integration {
             w.window?.setContentSize(NSSize(width: 1020, height: 670))
             // ResizeObserver is asynchronous and can be throttled when a build
             // or another app obscures this window. Check the final width itself.
+            // A non-overlay scrollbar reserves a strip on the right. The paper
+            // should span the usable WebKit viewport, with two 26 pt margins.
             var adaptiveWidth = try await measured()
-            for _ in 0..<20 where adaptiveWidth != 968 {
+            var viewport = try await p.run("return document.documentElement.clientWidth") as? Int ?? 0
+            for _ in 0..<20 where viewport > 1020 || adaptiveWidth != viewport - 52 {
                 await pause(50)
                 adaptiveWidth = try await measured()
+                viewport = try await p.run("return document.documentElement.clientWidth") as? Int ?? 0
             }
-            check(adaptiveWidth == 968, "full width responds to window resizing (\(adaptiveWidth))")
+            check(
+                (980...1020).contains(viewport) && adaptiveWidth == viewport - 52,
+                "full width responds to window resizing (\(adaptiveWidth) in \(viewport))")
             _ = try await p.run(
                 "document.querySelector('.reading-edge.right').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));return 1"
             )
@@ -247,15 +268,33 @@ extension Integration {
                 print("Reading line", section, now)
                 check(abs(now - CGFloat(section)) < 0.1, "editor stays on same section at split \(ratio)")
             }
+            for mode in [1, 3] {
+                w.setMode(mode)
+                await pause(190)
+                let caret = w.writer.selectedRange()
+                let here = w.writer.verticalOffset(for: w.lines.start(section))
+                w.scroll.contentView.scroll(to: NSPoint(x: 0, y: here))
+                await pause(150)
+                for theme in ["mono", "paper", "jade", "ink"] {
+                    Prefs.set("theme", theme)
+                    await pause(180)
+                    let now = w.writer.linePosition(w.lines, scrollY: w.scroll.contentView.bounds.minY)
+                    check(
+                        abs(now - CGFloat(section)) < 0.12 && w.writer.selectedRange() == caret,
+                        "editor \(mode) retains section and caret on \(theme) \(now)")
+                }
+            }
+            w.setMode(1)
+            await pause(150)
             w.scroll.contentView.scroll(to: .zero)
             await pause()
             w.toggleOutline()
-            resize(w.outlineDivider, to: 274) {
+            resize(w.outlineDivider, to: 260) {
                 check(w.outlineWidth == 260 && LayoutPreferences.outlineWidth == 205, "outline drag defers save")
                 escape()
             }
             check(w.outlineWidth == 205 && LayoutPreferences.outlineWidth == 205, "Escape reverts outline")
-            resize(w.outlineDivider, to: 274)
+            resize(w.outlineDivider, to: 260)
             resize(w.divider, to: w.divider.frame.midX + 2)
             check(w.splitRatio == 0.5, "native jitter keeps split")
             let target = w.leftInset + (w.background.bounds.width - w.leftInset) * 0.36
@@ -311,6 +350,8 @@ extension Integration {
             Prefs.set("bodyFont", "Songti SC")
             Prefs.set("codeFont", "Monaco")
             Prefs.set("theme", "paper")
+            Prefs.set("inkCursor", false)
+            Prefs.set("showIllustration", false)
             Prefs.set("size", 17)
             check(
                 !Prefs.elegant && !LayoutPreferences.showToolbar && window.toolbar?.isVisible == false,
@@ -322,6 +363,14 @@ extension Integration {
             check(w.mode == 2 && !p.web.isHidden && w.scroll.isHidden, "preview mode after relaunch")
             check(w.status.isHidden && w.statusRule.isHidden && !w.statusShown, "status hidden after relaunch")
             check(w.window?.toolbar?.isVisible == false, "toolbar hidden after relaunch")
+            check(!Prefs.inkCursor, "ink cursor opt-out persists across launches")
+            check(
+                !Prefs.showIllustration && !InkArt.visible && w.sidebar.illustrationHeight == 0,
+                "hiding illustrations persists across launches")
+            check(
+                Prefs.spacing(for: .paper) == .compact && Prefs.spacing(for: .mono) == .open
+                    && Prefs.spacing(for: .jade) == .automatic && Prefs.spacing(for: .ink) == .automatic,
+                "line spacing is remembered separately for each theme")
             check(
                 !Prefs.elegant && Prefs.theme == "paper" && Prefs.bodyFont == "Songti SC"
                     && Prefs.codeFont == "Monaco" && Prefs.size == 17,
@@ -344,7 +393,7 @@ extension Integration {
             w.installToolbar()
             w.restyle()
             check(
-                w.modeControl?.controlRepresentation == .collapsed && w.caption?.centered == true,
+                w.viewPicker?.tag == 2 && w.viewPicker?.isBordered == false && w.caption?.centered == true,
                 "return to elegant mode")
             w.setMode(3)
             check(
@@ -381,6 +430,13 @@ extension Integration {
             check(
                 w.splitRatio == 0.5 && p.readingWidth == 0 && w.outlineWidth == 205 && w.instantWidth == 0,
                 "reset widths")
+            check(!Prefs.inkCursor, "layout reset preserves cursor choice")
+            check(
+                !Prefs.showIllustration && Prefs.spacing(for: .paper) == .compact,
+                "layout reset leaves theme choices alone")
+            Prefs.defaults.removeObject(forKey: "showIllustration")
+            for theme in PageTheme.allCases { Prefs.defaults.removeObject(forKey: theme.lineKey) }
+            Prefs.defaults.removeObject(forKey: "inkCursor")
             Prefs.defaults.synchronize()
         }
         check(try doc.file.encode() == bytes && w.writer.string == text, "layout leaves Markdown untouched")

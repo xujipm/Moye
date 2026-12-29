@@ -80,15 +80,21 @@ globalThis.moyeImageSources=source=>{
 }
 // A hidden preview still supplies the outline. Skip HTML, syntax highlighting,
 // image requests and layout until that preview is actually needed.
-globalThis.moyeOutline=source=>{
-  const tokens=md.parse(source,{}), headings=[]
-  for(let i=0;i<tokens.length;i++) if(tokens[i].type==='heading_open') headings.push(heading(tokens,i))
-  return headings
+globalThis.moyeStructure=source=>{
+  const tokens=md.parse(source,{}), headings=[], items=[]
+  for(let i=0;i<tokens.length;i++) {
+    const t=tokens[i]
+    if(t.type==='heading_open') headings.push(heading(tokens,i))
+    if(t.type==='list_item_open' && t.map) items.push(t.map[0])
+  }
+  return {headings,items}
 }
+globalThis.moyeOutline=source=>globalThis.moyeStructure(source).headings
 function render(source, external=false) {
-  const env = {}, tokens = md.parse(source, env), headings = [], ids = new Set(), nextSuffix = new Map()
+  const env = {}, tokens = md.parse(source, env), headings = [], items = [], ids = new Set(), nextSuffix = new Map()
   for (let i=0;i<tokens.length;i++) {
     const t = tokens[i]
+    if (t.type==='list_item_open' && t.map) items.push(t.map[0])
     if (t.map && t.nesting>=0 && !t.hidden) t.attrSet('data-line',String(t.map[0]))
     if (t.type==='heading_open') {
       const label = textOf(tokens[i+1])
@@ -131,6 +137,6 @@ function render(source, external=false) {
       child.attrSet('src','')
     }
   }
-  return {html:md.renderer.render(tokens,md.options,env),headings}
+  return {html:md.renderer.render(tokens,md.options,env),headings,items}
 }
 globalThis.moyeRender=render

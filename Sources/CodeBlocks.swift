@@ -103,8 +103,8 @@ private actor CodeParser {
 
 @MainActor final class CodeTools: NSObject {
     unowned let owner: Workspace
-    let copyLine = NSButton()
-    let copyBlock = NSButton()
+    let copyLine = InkButton()
+    let copyBlock = InkButton()
     private var rendered: UInt64?
     private var worker: Task<Void, Never>?
     private(set) var fences = [CodeFence]()

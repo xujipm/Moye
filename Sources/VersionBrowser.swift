@@ -148,7 +148,7 @@ extension Workspace {
     func restyle() {
         let colors = owner.palette
         for label in [title, heading] {
-            label.font = owner.writer.typography.prose(16, weight: .semibold)
+            label.font = owner.writer.typography.headline(colors.theme.literary ? 17 : 16)
             label.textColor = colors.title
         }
         summary.textColor = colors.detail
@@ -197,7 +197,7 @@ extension Workspace {
         removeFromSuperview()
         owner.versions = nil
         owner.window?.toolbar?.isVisible = hadToolbar
-        owner.window?.titleVisibility = hadToolbar ? .hidden : .visible
+        owner.window?.titleVisibility = hadToolbar || owner.layoutBeforeFocus != nil ? .hidden : .visible
         owner.window?.makeFirstResponder(owner.editing ? owner.writer : owner.preview.web)
     }
     func reload() {

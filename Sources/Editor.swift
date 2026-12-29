@@ -13,6 +13,7 @@ extension NSColor {
 /// and find feedback with its standard geometry.
 private final class InkLayoutManager: NSLayoutManager {
     var inlinePaper: NSColor?
+    var tagRadius: CGFloat = 4
     override func fillBackgroundRectArray(
         _ rectArray: UnsafePointer<NSRect>, count: Int, forCharacterRange range: NSRange, color: NSColor
     ) {
@@ -21,10 +22,24 @@ private final class InkLayoutManager: NSLayoutManager {
             return
         }
         color.setFill()
+        // A fence reserves space above its label. Center the small lozenge
+        // on the glyphs, not on the full paragraph fragment.
+        if count == 1, let storage = textStorage, range.location < storage.length,
+            storage.attribute(.moyeCodeLanguage, at: range.location, effectiveRange: nil) != nil,
+            let face = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont
+        {
+            let rect = rectArray[0]
+            let baseline = location(forGlyphAt: glyphIndexForCharacter(at: range.location)).y
+            let height = min(rect.height - 2, ceil(face.pointSize * 1.5))
+            let top = min(rect.height - height - 1, max(1, round(baseline - face.xHeight * 0.63 - height / 2)))
+            let box = NSRect(x: rect.minX - 4, y: rect.minY + top, width: rect.width + 8, height: height)
+            NSBezierPath(roundedRect: box, xRadius: tagRadius, yRadius: tagRadius).fill()
+            return
+        }
         for r in UnsafeBufferPointer(start: rectArray, count: count) {
             let v = min(3, r.height * 0.1)
             let box = r.insetBy(dx: -1.7, dy: v)
-            NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+            NSBezierPath(roundedRect: box, xRadius: tagRadius, yRadius: tagRadius).fill()
         }
     }
 }
@@ -33,6 +48,7 @@ final class WritingView: NSTextView {
     var insertImage: ((Data, String) -> Void)?
     var compositionEnded: (() -> Void)?
     let live = LiveMarkdown()
+    let motion = WritingMotion()
     private var previousBand: NSRect?
     let pictureHandle = PictureHandle()
     var fontSize: CGFloat = 16
@@ -84,13 +100,14 @@ final class WritingView: NSTextView {
             NSTrackingArea(
                 rect: .zero,
                 options: [
-                    .mouseMoved, .mouseEnteredAndExited, .inVisibleRect, .activeInKeyWindow,
+                    .mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .inVisibleRect, .activeInKeyWindow,
                 ], owner: v, userInfo: nil))
         return v
     }
     func configure(_ colors: Palette, size: CGFloat, useMono: Bool, instant: Bool = false) {
         guard let storage = textStorage, let layout = layoutManager, !hasMarkedText() else { return }
         let all = NSRange(location: 0, length: storage.length)
+        motion.cancel()
         let changing = live.enabled != instant
         pictureHandle.clear()
         live.reset(enabled: instant)
@@ -103,32 +120,38 @@ final class WritingView: NSTextView {
             }
         }
         (layout as? InkLayoutManager)?.inlinePaper = colors.inline
+        (layout as? InkLayoutManager)?.tagRadius = colors.theme.radius.tag
         palette = colors
         typography = Typography()
         fontSize = size
         mono = useMono
         paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = max(4, round(size * (instant ? 0.45 : 0.36)))
+        let leading = colors.theme.leading(Prefs.spacing(for: colors.theme))
+        paragraph.lineSpacing = leading.lineGap(size: size, instant: instant)
         paragraph.defaultTabInterval = baseFont.maximumAdvancement.width * 4
         paragraph.tabStops = []
         paragraph.lineBreakMode = .byWordWrapping
         backgroundColor = instant ? palette.preview : palette.editor
-        insertionPointColor = palette.accent
+        insertionPointColor = palette.seal
         selectedTextAttributes = [.backgroundColor: palette.accent.withAlphaComponent(0.2)]
         defaultParagraphStyle = paragraph
         typingAttributes = base
         storage.setAttributes(base, range: all)
+        if !instant, let w = delegate as? Workspace {
+            styleSourceHeadings(w.headings, lines: w.lines)
+        }
         if changing {
             layout.invalidateGlyphs(forCharacterRange: all, changeInLength: 0, actualCharacterRange: nil)
         }
         setAccessibilityLabel(instant ? "Markdown 即时渲染编辑区" : "Markdown 编辑区")
         highlight()
         setNeedsDisplay(visibleRect)
+        motion.follow(self)
     }
     private static let patterns: [NSRegularExpression] = [
         #"(?m)^\s{0,3}>[^\n]*"#,
-        #"(?m)^(?:[ \t]*)(?:[-+*]|\d+[.)])(?=\s)|^#{1,6}(?=\s)|\[[xX ]\](?=\s)|^[-*_]{3,}$"#,
-        #"(?m)^#{1,6}[ \t]+[^\n]*"#,
+        #"(?m)^(?:[ \t]*)(?:[-+*]|\d+[.)])(?=\s)|\[[xX ]\](?=\s)|^[-*_]{3,}$"#,
+        #"(?m)^ {0,3}#{1,6}(?=[ \t]|$)"#,
         #"\*\*[^*\n]+\*\*|__[^_\n]+__"#,
         #"(?<!\*)\*[^*\n]+\*(?!\*)|~~[^\n~]+~~"#,
         #"!?\[[^\]\n]*\]\([^\n)]*\)"#,
@@ -160,14 +183,15 @@ final class WritingView: NSTextView {
             layout.removeTemporaryAttribute(key, forCharacterRange: range)
         }
         let colors = [
-            palette.detail, palette.accent, palette.accent, palette.strong, palette.strong, palette.accent,
+            palette.detail, palette.detail, palette.detail, palette.strong, palette.strong, palette.accent,
             palette.code, palette.code,
         ]
         let bold =
             mono ? typography.fixed(fontSize, weight: .semibold) : typography.prose(fontSize, weight: .semibold)
         for (i, re) in Self.patterns.enumerated() {
             var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: colors[i]]
-            if i == 2 || i == 3 { attrs[.font] = bold }
+            if i == 2 { attrs[.font] = baseFont }
+            if i == 3 { attrs[.font] = bold }
             if i == 6 {
                 attrs[.backgroundColor] = palette.inline
                 attrs[.font] = typography.fixed(fontSize)
@@ -188,14 +212,31 @@ final class WritingView: NSTextView {
         super.doCommand(by: selector)
     }
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        motion.cancel()
+        updateLineBand()
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
         if let w = delegate as? Workspace { w.quickInsert.schedule() }
     }
     override func unmarkText() {
         let wasMarked = hasMarkedText()
         super.unmarkText()
-        if wasMarked { compositionEnded?() }
+        if wasMarked {
+            updateLineBand()
+            compositionEnded?()
+            motion.follow(self)
+        }
     }
+    // Asking TextKit to lay out an offscreen caret can resize a long
+    // manuscript and scroll the clip view during a drawing pass.
+    func laidOutCharacters(in rect: NSRect) -> NSRange? {
+        guard let layout = layoutManager, let container = textContainer else { return nil }
+        let box = rect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+        let glyphs = layout.glyphRange(forBoundingRectWithoutAdditionalLayout: box, in: container)
+        guard glyphs.length > 0 else { return nil }
+        let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        return range.length > 0 && range.location != NSNotFound ? range : nil
+    }
+
     // Follow just the visual line at the insertion point, including a wrapped
     // continuation or the empty line after a final newline. Never write into
     // the text storage and never cover selected or marked text.
@@ -205,18 +246,27 @@ final class WritingView: NSTextView {
             selectedRange().location <= storage.length
         else { return nil }
         let location = selectedRange().location
+        if layout.allowsNonContiguousLayout {
+            guard let visible = laidOutCharacters(in: visibleRect),
+                location >= visible.location, min(location, storage.length - 1) < NSMaxRange(visible)
+            else { return nil }
+        }
         let fragment: NSRect
+        let written: CGFloat
         if location == storage.length && layout.extraLineFragmentTextContainer != nil {
             fragment = layout.extraLineFragmentRect
+            written = 0
         } else {
             let glyph = layout.glyphIndexForCharacter(at: min(location, storage.length - 1))
             guard glyph < layout.numberOfGlyphs else { return nil }
             fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            written = layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).maxX
         }
         let margin = max(8, textContainerOrigin.x - 11)
         return NSRect(
-            x: margin, y: fragment.minY + textContainerOrigin.y, width: max(0, bounds.width - 2 * margin),
-            height: fragment.height)
+            x: margin, y: fragment.minY + textContainerOrigin.y + 0.75,
+            width: min(max(fontSize * 8, written + fontSize * 5), max(0, bounds.width - 2 * margin)),
+            height: max(0, fragment.height - 1.5))
     }
     func updateLineBand() {
         if let previousBand { setNeedsDisplay(previousBand.insetBy(dx: -3, dy: -3)) }
@@ -225,10 +275,18 @@ final class WritingView: NSTextView {
     }
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted { setNeedsDisplay(visibleRect) }
+        if accepted {
+            setNeedsDisplay(visibleRect)
+            motion.follow(self)
+        }
         return accepted
     }
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        motion.realign(self)
+    }
     override func resignFirstResponder() -> Bool {
+        motion.cancel()
         let accepted = super.resignFirstResponder()
         if accepted { setNeedsDisplay(visibleRect) }
         return accepted
@@ -241,14 +299,16 @@ final class WritingView: NSTextView {
         }
         guard let band = activeLineBand, rect.intersects(band) else { return }
         previousBand = band
-        palette.lineWash.setFill()
-        NSBezierPath(roundedRect: band, xRadius: 6, yRadius: 6).fill()
-        let height = min(16, band.height * 0.58)
-        palette.accent.withAlphaComponent(0.46).setFill()
-        NSBezierPath(
-            roundedRect: NSRect(x: band.minX, y: round(band.midY - height / 2), width: 2, height: height),
-            xRadius: 1, yRadius: 1
-        ).fill()
+        NSGraphicsContext.saveGraphicsState()
+        let radius = min(5, palette.theme.radius.block)
+        NSBezierPath(roundedRect: band, xRadius: radius, yRadius: radius).addClip()
+        let ink = palette.lineWash
+        let fade = min(band.width, fontSize * 7)
+        ink.setFill()
+        NSRect(x: band.minX, y: band.minY, width: band.width - fade, height: band.height).fill()
+        NSGradient(starting: ink, ending: ink.withAlphaComponent(0))?.draw(
+            in: NSRect(x: band.maxX - fade, y: band.minY, width: fade, height: band.height), angle: 0)
+        NSGraphicsContext.restoreGraphicsState()
     }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -256,6 +316,17 @@ final class WritingView: NSTextView {
         if let owner = delegate as? Workspace {
             owner.search.drawMatches(dirtyRect)
             guard textStorage?.length == 0, !hasMarkedText(), owner.loaded else { return }
+            if InkArt.visible && owner.sidebar.isHidden && visibleRect.height > 278 {
+                let width = min(470, visibleRect.width * 0.65, (visibleRect.height - 128) * 2)
+                let trailing = palette.theme == .jade || palette.theme == .mono
+                let right = visibleRect.maxX - width - (palette.theme == .jade ? 35 : 0)
+                let margin: CGFloat = palette.theme == .paper ? 0 : 26
+                InkArt.draw(
+                    in: NSRect(
+                        x: trailing ? right : 0, y: visibleRect.maxY - width * 0.46 - margin, width: width,
+                        height: width * 0.46),
+                    palette: palette, opacity: palette.theme == .mono ? 0.33 : 0.54)
+            }
             let font = typography.prose(min(fontSize, 16))
             let rect = NSRect(
                 x: textContainerOrigin.x + 4, y: textContainerOrigin.y,
@@ -265,11 +336,37 @@ final class WritingView: NSTextView {
                 color: palette.detail, alignment: .left)
         }
     }
-    override func mouseMoved(with event: NSEvent) {
-        if live.enabled && !hasMarkedText() {
-            pictureHandle.hover(live.pictureHit(convert(event.locationInWindow, from: nil), view: self))
+    override func resetCursorRects() {
+        if InkCursor.enabled {
+            addCursorRect(visibleRect, cursor: InkCursor.text)
+        } else {
+            super.resetCursorRects()
         }
+    }
+    override func cursorUpdate(with event: NSEvent) { updatePointer(event) }
+    override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
+        updatePointer(event)
+    }
+    private func updatePointer(_ event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let root = window?.contentView,
+            root.hitTest(root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow)
+                === self
+        else { return }
+        guard live.enabled, !hasMarkedText() else {
+            InkCursor.text.set()
+            return
+        }
+        let hit = live.pointerHit(point, view: self)
+        pictureHandle.hover(hit.photo)
+        if hit.action {
+            InkCursor.action.set()
+        } else if hit.photo != nil, event.modifierFlags.contains(.command) {
+            if #available(macOS 15, *) { NSCursor.zoomIn.set() } else { NSCursor.pointingHand.set() }
+        } else {
+            InkCursor.text.set()
+        }
     }
     override func mouseExited(with event: NSEvent) {
         pictureHandle.hover(nil)
@@ -414,11 +511,16 @@ final class WritingView: NSTextView {
     }
     func linePosition(_ lines: Lines, scrollY: CGFloat) -> CGFloat {
         guard let layout = layoutManager, let container = textContainer, lines.length > 0 else { return 0 }
+        // When noncontiguous layout resolves estimated line heights above the
+        // viewport, TextKit moves the clip origin to keep the same text visible.
+        // Measure both the probe and the line in the resulting coordinates.
+        let origin = visibleRect.minY
         let char = layout.characterIndex(
             for: NSPoint(x: 1, y: max(0, scrollY)), in: container, fractionOfDistanceBetweenInsertionPoints: nil)
         let i = lines.index(at: char)
         let top = verticalOffset(for: lines.start(i))
         let height = max(1, verticalOffset(for: lines.start(i + 1)) - top)
-        return CGFloat(i) + min(1, max(0, (scrollY - top) / height))
+        let y = scrollY + (visibleRect.minY - origin)
+        return CGFloat(i) + min(1, max(0, (y - top) / height))
     }
 }

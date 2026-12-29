@@ -7,7 +7,7 @@ extra=()
 options=(-O -whole-module-optimization)
 if [[ "${1:-}" == "test" ]]; then
     name=MoyeTest
-    extra=(-D INTEGRATION Tests/Integration.swift Tests/WindowProof.swift Tests/LayoutTests.swift Tests/LiveTests.swift Tests/UpgradeTests.swift Tests/IterationTests.swift Tests/AppearanceTests.swift)
+    extra=(-D INTEGRATION Tests/Integration.swift Tests/WindowProof.swift Tests/LayoutTests.swift Tests/LiveTests.swift Tests/UpgradeTests.swift Tests/IterationTests.swift Tests/AppearanceTests.swift Tests/InkTests.swift Tests/SceneTests.swift Tests/DirectoryTests.swift Tests/ExportTests.swift Tests/ChapterStripTests.swift)
     options=(-Onone)
 elif [[ "${1:-}" == "debug" ]]; then
     options=(-Onone)
@@ -44,9 +44,11 @@ lipo "$binary" -verify_arch "${architectures[@]}"
 cp Resources/Info.plist "$stage/Contents/Info.plist"
 if [[ "$name" == MoyeTest ]]; then
     plutil -replace CFBundleIdentifier -string me.xuji.moye.test "$stage/Contents/Info.plist"
+    plutil -insert LSBackgroundOnly -bool true "$stage/Contents/Info.plist"
 fi
 plutil -lint "$stage/Contents/Info.plist"
-cp Resources/{ReadingWidth.js,Preview.js,Preview.css,海边手记.md,潮汐札记.md,coast.png,Moye.icns} Vendor/{render.min.js,第三方许可.txt} "$stage/Contents/Resources/"
+cp Resources/{ReadingWidth.js,Preview.js,Preview.css,海边手记.md,潮汐札记.md,湖上小记.md,coast.png,Moye.icns} \
+    Resources/{Celadon,Plum,Bamboo,PineLake}.png Vendor/{render.min.js,第三方许可.txt} "$stage/Contents/Resources/"
 if [[ "${1:-}" == "release" && -n "${MOYE_SIGN_IDENTITY:-}" ]]; then
     [[ "$MOYE_SIGN_IDENTITY" == "Developer ID Application: "* ]] || { echo "Expected a Developer ID Application identity" >&2; exit 1; }
     sign=(codesign --force --sign "$MOYE_SIGN_IDENTITY" --options runtime --timestamp)

@@ -48,7 +48,8 @@ extension Integration {
         }
         check(
             visible(w) == ["outline", "documentName", "layout", "more"]
-                && w.modeControl?.controlRepresentation == .collapsed, "elegant mode uses a single layout switch")
+                && w.viewPicker?.isBordered == false && w.viewPicker?.window === win && w.modeControl == nil,
+            "elegant mode uses a single unframed layout switch")
         let selection = writer.selectedRange()
         let apple = NSApp.mainMenu?.items.first?.submenu
         check(
@@ -68,16 +69,21 @@ extension Integration {
         check(
             w.location.isHidden && !w.status.title.contains("UTF") && !w.status.isHidden,
             "minimal footer shows one count")
-        w.toggleDetails()
+        // Exercise the live content without creating a system popover.
+        w.updateDetails()
         await pause(130)
         check(
             w.info.details[4].stringValue == "UTF-8" && w.info.details[5].stringValue == "LF"
                 && w.info.details[3].stringValue == w.location.title,
             "document information includes position, encoding and line endings")
-        if proofs, let pop = w.info.popover.contentViewController?.view.window {
-            try proofPanel(pop, to: dir.appendingPathComponent("status.png"), withFrame: true)
+        if proofs, let content = w.info.popover.contentViewController?.view {
+            let host = NSPanel(
+                contentRect: content.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            keepOffscreen(host)
+            host.contentView = content
+            try proofPanel(host, to: dir.appendingPathComponent("status.png"))
+            host.contentView = nil
         }
-        w.info.popover.close()
         w.announce("已复制这一行", seconds: 0.11)
         check(w.status.title == "已复制这一行", "temporary confirmation replaces footer")
         await pause(150)
@@ -95,7 +101,7 @@ extension Integration {
         }
         await pause(200)
         check(
-            s.cards.count == 3 && s.cards[0].state == .on && s.toolbar.selectedSegment == 0
+            s.cards.count == Typography.themeKeys.count && s.cards[0].state == .on && s.toolbar.selectedSegment == 0
                 && s.body.indexOfSelectedItem == 0 && s.code.indexOfSelectedItem == 0,
             "settings reflect theme defaults")
         if proofs { try proofPanel(settings, to: dir.appendingPathComponent("preferences.png"), withFrame: true) }
@@ -227,10 +233,13 @@ extension Integration {
             w.validateMenuItem(elegant) && elegant.state == .on && s.toolbar.selectedSegment == 0
                 && next.caption?.centered == true, "menu, settings and open windows stay in sync")
         for mode in 0...3 {
-            w.setMode(mode)
+            let menu = w.viewChoicesMenu()
+            guard let entry = menu.item(at: mode) else { throw CocoaError(.fileReadUnknown) }
+            w.viewMenu(entry)
             check(
-                w.modeControl?.selectedIndex == mode && w.modeControl?.image != nil,
-                "collapsed switch follows mode \(mode)")
+                w.viewPicker?.tag == mode && w.viewPicker?.toolTip?.contains(LayoutPreferences.modes[mode]) == true
+                    && w.viewChoicesMenu().items.filter { $0.state == .on }.map(\.tag) == [mode],
+                "custom page switch follows mode \(mode)")
         }
         win.setContentSize(NSSize(width: 720, height: 440))
         await pause(180)
@@ -494,12 +503,44 @@ extension Integration {
                 for _ in 0..<30 where w.preview.rendering || w.palette.dark != (mode == "dark") { await pause(40) }
                 try await w.preview.awaitAssets()
                 let p = w.palette
+                let look = p.theme
+                let custom = Prefs.inkCursor && !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+                check(
+                    InkArt.image(for: p) != nil && (w.sidebar.illustrationHeight > 0) == InkArt.visible,
+                    "illustration loaded and respects visibility \(suffix)")
+                let pointer =
+                    try await w.preview.run(
+                        "return getComputedStyle(document.querySelector('input:checked')).cursor") as? String
+                check(
+                    custom ? pointer?.contains("data:image/png") == true : pointer == "pointer",
+                    "reader pointer follows theme and contrast setting \(suffix)")
+                let dimensions =
+                    try await w.preview.run(
+                        """
+                        const css=s=>getComputedStyle(document.querySelector(s))
+                        const number=v=>Math.round(parseFloat(v)*100)
+                        return [number(css('p').lineHeight),number(css('h1').fontSize),
+                             number(css('.code-sample').borderRadius),number(css('.code-language').borderRadius)]
+                        """) as? [Double] ?? []
+                let lead = look.leading(Prefs.spacing(for: look))
+                let pixels: [CGFloat] = [
+                    lead.reader * (Prefs.size + 1), look.heading.first * (Prefs.size + 1),
+                    look.radius.block, look.radius.tag,
+                ]
+                check(
+                    dimensions.count == pixels.count
+                        && zip(dimensions, pixels).allSatisfy { abs($0 - Double($1) * 100) < 2 }
+                        && writer.paragraph.lineSpacing == lead.lineGap(size: Prefs.size, instant: false),
+                    "source and web metrics match theme \(suffix) \(dimensions)")
                 let tokens = [p.keyword, p.string, p.number, p.function, p.comment, p.removed]
                 let ratios = tokens.flatMap { [contrast($0, p.editor), contrast($0, p.codePaper)] }
                 let checkPairs = [
                     (p.title, p.preview), (p.text, p.preview), (p.detail, p.tint), (p.accent, p.editor),
                     (p.accent, p.inline), (p.detail, p.codePaper), (p.accent, p.codePaper),
-                    (p.detail, p.editor), (p.detail, p.preview),
+                    (p.detail, p.editor), (p.detail, p.preview), (p.seal, p.preview), (p.seal, p.editor),
+                    (p.detail, p.margin), (p.bookmark, p.margin), (p.accent, p.margin), (p.section, p.margin),
+                    (p.section, p.editor), (p.section, p.preview), (p.headingInk(4), p.editor),
+                    (p.headingInk(4), p.preview),
                 ]
                 let minimum = (ratios + checkPairs.map { contrast($0.0, $0.1) }).min()!
                 check(
@@ -533,11 +574,118 @@ extension Integration {
                 writer.setSelectedRange(NSRange(location: "# 潮汐札记\n".utf16.count, length: 0))
                 w.scroll.contentView.scroll(to: .zero)
                 await pause(260)
+                let face = writer.textStorage?.attribute(.font, at: 2, effectiveRange: nil) as? NSFont
+                check(
+                    face?.pointSize == round(look.heading.first * (Prefs.size + 1))
+                        && writer.paragraph.lineSpacing == lead.lineGap(size: Prefs.size, instant: true),
+                    "instant view uses the heading scale and leading \(suffix)")
                 check(
                     writer.activeLineBand == nil && !doc.isDocumentEdited && (try? doc.file.encode()) == original,
                     "instant view retains exact sample \(suffix)")
                 if proofs { try await proof(w, to: dir.appendingPathComponent("live-\(suffix).png")) }
             }
         }
+        try await verifyThemeSettings(w, dir: dir, proofs: proofs)
+        check(
+            !doc.isDocumentEdited && (try? doc.file.encode()) == original,
+            "switching themes, spacing and illustrations never changes Markdown")
+    }
+
+    private static func verifyThemeSettings(_ w: Workspace, dir: URL, proofs: Bool) async throws {
+        let app = NSApp.delegate as! ApplicationDelegate
+        Prefs.set("mode", "light")
+        w.setMode(1)
+        w.showOutline(true)
+        w.window?.setContentSize(NSSize(width: 1310, height: 880))
+        app.showPreferences(nil)
+        guard let s = app.preferences, let window = s.window else { throw CocoaError(.fileReadUnknown) }
+        let keys = PageTheme.allCases.map(\.lineKey) + ["inkCursor", "showIllustration"]
+        let old = keys.map { ($0, Prefs.defaults.object(forKey: $0)) }
+        defer {
+            for (key, value) in old { Prefs.defaults.set(value, forKey: key) }
+            window.close()
+        }
+        let selection = w.writer.selectedRange()
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        var brushes = Set<String>()
+        for (i, theme) in PageTheme.allCases.enumerated() {
+            let style = theme.rawValue
+            s.cards[i].performClick(nil)
+            await pause(170)
+            check(
+                Prefs.page == theme && s.cards.filter { $0.state == .on }.map(\.tag) == [i]
+                    && s.spacing.selectedSegment == 0 && s.cursor.isEnabled == !contrast
+                    && s.illustration.isEnabled == !contrast, "appearance panel switches to \(style)")
+            if proofs {
+                try proofPanel(window, to: dir.appendingPathComponent("panel-\(style).png"), withFrame: true)
+                try proofPointers(to: dir.appendingPathComponent("pointers-\(style).png"))
+            }
+            let setting = LineSpacing.allCases[(i + 1) % LineSpacing.allCases.count]
+            s.spacing.selectedSegment = LineSpacing.allCases.firstIndex(of: setting)!
+            _ = s.spacing.sendAction(s.spacing.action, to: s.spacing.target)
+            await pause(180)
+            let leading = theme.leading(setting)
+            check(
+                Prefs.spacing(for: theme) == setting && w.writer.selectedRange() == selection
+                    && w.writer.paragraph.lineSpacing == leading.lineGap(size: Prefs.size, instant: false),
+                "line spacing control updates source and keeps selection \(style)")
+            let html = try await w.preview.export(title: theme.name)
+            let rhythm =
+                try await w.preview.run("return document.documentElement.style.getPropertyValue('--leading')")
+                as? String ?? ""
+            check(
+                Double(rhythm) == Double(leading.reader) && html.contains("--leading")
+                    && html.contains("data-theme=\"\(style)\"") && !html.contains("--moye-action")
+                    && !html.contains("data:image/png") && !html.contains(theme.illustration),
+                "HTML includes typography and excludes UI assets \(style)")
+            brushes.insert(InkCursor.webBrush)
+            if !contrast {
+                s.illustration.performClick(nil)
+                check(
+                    !InkArt.visible && w.sidebar.illustrationHeight == 0 && InkCursor.enabled,
+                    "hiding art keeps the pointer \(style)")
+                s.illustration.performClick(nil)
+                s.cursor.performClick(nil)
+                check(
+                    w.sidebar.illustrationHeight > 0 && InkCursor.action === NSCursor.pointingHand
+                        && InkCursor.text === NSCursor.iBeam, "hiding pointer keeps the art \(style)")
+                s.cursor.performClick(nil)
+            }
+        }
+        check(brushes.count == PageTheme.allCases.count, "four distinct reader pointers")
+        if let event = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f703}",
+            charactersIgnoringModifiers: "\u{f703}", isARepeat: false, keyCode: 124)
+        {
+            s.cards.last?.keyDown(with: event)
+            check(
+                Prefs.page == .jade && s.spacing.selectedSegment == 1,
+                "right arrow wraps to the first theme and restores its spacing")
+        } else {
+            check(false, "theme key event available")
+        }
+        window.close()
+        guard proofs else { return }
+        w.showOutline(false)
+        w.setMode(3)
+        let blank = MoyeDocument()
+        NSDocumentController.shared.addDocument(blank)
+        blank.makeWindowControllers()
+        blank.showWindows()
+        defer { blank.close() }
+        guard let sheet = blank.workspace, let pane = sheet.window else { throw CocoaError(.fileReadUnknown) }
+        sheet.showOutline(false)
+        sheet.setMode(3)
+        pane.setContentSize(NSSize(width: 890, height: 515))
+        for theme in PageTheme.allCases {
+            Prefs.set("theme", theme.rawValue)
+            await pause(160)
+            try await proof(sheet, to: dir.appendingPathComponent("empty-\(theme.rawValue).png"))
+        }
+        check(
+            sheet.writer.string.isEmpty && (try? blank.file.encode())?.isEmpty == true
+                && !blank.isDocumentEdited && !NSApp.isActive,
+            "illustrated blank pages are empty and remain offscreen")
     }
 }

@@ -1,20 +1,6 @@
 import AppKit
 import WebKit
 
-final class HeadingRow: NSTableRowView {
-    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
-    override func drawSelection(in dirtyRect: NSRect) {
-        guard let colors = (window?.windowController as? Workspace)?.palette else { return }
-        let tile = bounds.insetBy(dx: 7, dy: 0.5)
-        colors.selected.setFill()
-        NSBezierPath(roundedRect: tile, xRadius: 7, yRadius: 7).fill()
-        colors.accent.withAlphaComponent(0.76).setFill()
-        NSBezierPath(
-            roundedRect: NSRect(x: tile.minX + 1, y: tile.midY - 6.5, width: 2, height: 13), xRadius: 1, yRadius: 1
-        ).fill()
-    }
-}
-
 final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate, NSTableViewDataSource,
     NSTableViewDelegate
 {
@@ -23,38 +9,36 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     let writer = WritingView.make()
     let preview = Preview()
     let divider = Divider()
-    let sidebar: NSView = {
-        #if compiler(>=6.2)
-            if #available(macOS 26, *) {
-                let glass = NSGlassEffectView()
-                glass.cornerRadius = 18
-                return glass
-            }
-        #endif
-        let material = NSVisualEffectView()
-        material.material = .sidebar
-        material.blendingMode = .withinWindow
-        material.wantsLayer = true
-        material.layer?.cornerRadius = 14
-        material.layer?.masksToBounds = true
-        return material
-    }()
+    let editorRail = PageRail()
+    let previewRail = PageRail()
+    let outlineRail = PageRail()
+    var nativeRails = PageRail.useNative
+    let sidebar = OutlinePaper(frame: NSRect(x: 0, y: 0, width: 205, height: 560))
     let toc = NSTableView()
-    let outlineContent = NSView(frame: NSRect(x: 0, y: 0, width: 205, height: 560))
-    let outlineTitle = NSTextField(labelWithString: "文稿大纲")
+    let outlineMotion = OutlineMotion()
+    let outlineTitle = OutlineTitle()
+    let outlineFind = OutlineButton()
     let outlineSearch = SearchField("查找标题", enclosed: true)
     lazy var search = DocumentSearch(self)
-    let foldAll = NSButton()
+    let foldAll = OutlineButton()
     var outline = SectionIndex()
     var visibleHeadings = [Int]()
+    var readingLines: ClosedRange<Int>?
+    var readingRows: Range<Int> = 0..<0
+    var priorOutlineQuery: String?
     let outlineScroll = NSScrollView()
-    let emptyOutline = NSTextField(labelWithString: "写下标题，大纲便会出现")
+    let emptyOutline = NSTextField(labelWithString: "写下标题，便有了目录")
     let info = DocumentStatus()
     let status = StatusItem()
+    let chapter = ChapterButton()
+    let chapterStrip = ChapterStrip()
     let location = StatusItem()
     let syncButton = StatusItem()
-    let statusRule = NSBox()
+    let pageHead = PageFade(atTop: true)
+    let outlineHead = PageFade(atTop: true)
+    let statusRule = PageFade(atTop: false)
     var headings = [Heading]()
+    var listLines = [Int]()
     var lines = Lines("")
     var palette = Palette(dark: false, style: "jade")
     var pending: DispatchWorkItem?
@@ -77,8 +61,10 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     let instantLeft = Divider()
     let instantRight = Divider()
     var statusShown = LayoutPreferences.showStatus
+    var layoutBeforeFocus: (outline: Bool, tools: Bool, status: Bool)?
     let outlineDivider = Divider()
     var modeControl: NSToolbarItemGroup?
+    weak var viewPicker: PageButton?
     var caption: DocumentCaption?
     lazy var tableEditor = TableEditor(self)
     lazy var quickInsert = QuickInsert(self)
@@ -108,9 +94,6 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         w.contentMinSize = NSSize(width: 720, height: 400)
         w.acceptsMouseMovedEvents = true
         w.isReleasedWhenClosed = false
-        #if INTEGRATION
-            w.isRestorable = false
-        #endif
         w.tabbingMode = .automatic
         w.tabbingIdentifier = "Moye.documents"
         w.toolbarStyle = .unified
@@ -120,8 +103,12 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         setupStatus()
         installToolbar()
         showOutline(LayoutPreferences.showOutline)
-        w.center()
-        w.setFrameAutosaveName("Moye.Main")
+        #if INTEGRATION
+            Integration.keepOffscreen(w)
+        #else
+            w.center()
+            w.setFrameAutosaveName("Moye.Main")
+        #endif
         background.onAppearance = { [weak self] in
             DispatchQueue.main.async { self?.restyle() }
         }
@@ -137,12 +124,18 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
             NotificationCenter.default.addObserver(
                 self, selector: #selector(finishBlockUndo(_:)), name: name, object: nil)
         }
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
+        scroll.hasVerticalScroller = nativeRails
+        // Keep a stable content width on Macs using permanent scroll bars;
+        // inserting the gutter after restoring a reading mark rewraps the page.
+        scroll.autohidesScrollers = scroll.scrollerStyle == .overlay
         scroll.borderType = .noBorder
         scroll.drawsBackground = true
         scroll.documentView = writer
         scroll.contentView.postsBoundsChangedNotifications = true
+        scroll.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(viewportResized), name: NSView.frameDidChangeNotification,
+            object: scroll.contentView)
         writer.delegate = self
         writer.compositionEnded = { [weak self] in
             self?.scheduleUpdate()
@@ -156,9 +149,16 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         background.addSubview(scroll)
         background.addSubview(preview.web)
         background.addSubview(divider)
+        for edge in [pageHead, outlineHead, statusRule] { background.addSubview(edge) }
         configureDividers()
+        installRails()
+        chapterStrip.install(in: self)
         preview.onReady = { [weak self] in self?.render() }
-        preview.onHeadings = { [weak self] h in self?.updateHeadings(h) }
+        preview.onHeadings = { [weak self] headings, items in
+            guard let self else { return }
+            self.listLines = items
+            self.updateHeadings(headings)
+        }
         preview.onJump = { [weak self] line in self?.jump(line) }
         preview.onTable = { [weak self] line, column in
             guard let self, !self.needsPreview, self.showsPreview else { return }
@@ -179,7 +179,14 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
             self.writer.apply(
                 .toggleTask, at: NSRange(location: self.lines.start(line), length: 0), keepSelection: true)
         }
-        preview.onScroll = { [weak self] line, ratio in self?.moveEditor(line, ratio) }
+        preview.onPage = { [weak self] page, pin in
+            guard let self, self.loaded, self.showsPreview, !self.needsPreview else { return }
+            if let pin {
+                guard pin.valid(self.lines) else { return }
+                self.moveEditor(pin)
+            }
+            self.chapterStrip.previewChanged(page, scrolled: pin != nil)
+        }
         preview.onError = { [weak self] error in
             self?.lastPreviewError = error.localizedDescription
             self?.refreshStatus()
@@ -188,15 +195,8 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     }
     func setupOutline() {
         sidebar.isHidden = true
-        let content = outlineContent
+        let content = sidebar
         content.wantsLayer = true
-        content.layer?.cornerRadius = 15
-        let label = outlineTitle
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = .secondaryLabelColor
-        label.frame = NSRect(x: 17, y: 519, width: 160, height: 22)
-        label.autoresizingMask = [.minYMargin]
-        content.addSubview(label)
         setupOutlineControls(in: content)
         let column = NSTableColumn(identifier: .init("Heading"))
         column.resizingMask = .autoresizingMask
@@ -205,7 +205,7 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         toc.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         toc.style = .plain
         toc.selectionHighlightStyle = .regular
-        toc.intercellSpacing = NSSize(width: 0, height: 2)
+        toc.intercellSpacing = .zero
         toc.backgroundColor = .clear
         toc.rowHeight = 29
         toc.headerView = nil
@@ -215,27 +215,26 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         toc.action = #selector(outlineClicked)
         toc.allowsEmptySelection = true
         outlineScroll.drawsBackground = false
-        outlineScroll.hasVerticalScroller = true
+        outlineScroll.hasVerticalScroller = nativeRails
         outlineScroll.autohidesScrollers = true
         outlineScroll.documentView = toc
-        outlineScroll.frame = NSRect(x: 0, y: 12, width: 205, height: 464)
+        outlineScroll.frame = NSRect(x: 0, y: 9, width: 200, height: 491)
         outlineScroll.autoresizingMask = [.width, .height]
+        // The painting is part of the paper. Rows and their controls always sit above it.
+        content.addSubview(sidebar.scene)
         content.addSubview(outlineScroll)
+        content.addSubview(content.listHead)
+        content.addSubview(content.listFoot)
         emptyOutline.font = .systemFont(ofSize: 12)
         emptyOutline.textColor = .secondaryLabelColor
-        emptyOutline.frame = NSRect(x: 17, y: 443, width: 180, height: 21)
-        emptyOutline.autoresizingMask = [.minYMargin]
+        emptyOutline.alignment = .center
+        emptyOutline.maximumNumberOfLines = 2
+        emptyOutline.lineBreakMode = .byWordWrapping
+        emptyOutline.frame = NSRect(x: 12, y: 451, width: 181, height: 38)
+        emptyOutline.autoresizingMask = [.width, .minYMargin]
         content.addSubview(emptyOutline)
-        #if compiler(>=6.2)
-            if #available(macOS 26, *), let glass = sidebar as? NSGlassEffectView {
-                glass.contentView = content
-                return
-            }
-        #endif
-        content.autoresizingMask = [.width, .height]
-        sidebar.frame = content.frame
-        sidebar.addSubview(content)
-
+        installOutlineRail()
+        sidebar.layoutScene()
     }
     // A pixel offset points at a different sentence after TextKit rewraps.
     // Keep the visible source line and the fraction read within that line.
@@ -276,7 +275,21 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
             scroll.reflectScrolledClipView(scroll.contentView)
         }
     }
+    @objc private func viewportResized() {
+        guard mode == 3, loaded else { return }
+        // Let AppKit finish tiling the scroll view before reflowing the text.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.loaded, self.mode == 3,
+                abs(self.writer.textContainerInset.width - self.instantInset) > 0.25
+            else { return }
+            self.layout()
+        }
+    }
+    private var arrangingPanes = false
     func layout() {
+        // Restoring a text anchor after resizing is not a scroll gesture.
+        arrangingPanes = true
+        defer { arrangingPanes = false }
         let b = background.bounds
         guard b.width > 0, b.height > 0 else { return }
         let footer = statusHeight
@@ -293,9 +306,10 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         let anchor = resizing ? editorAnchor() : nil
         search.position(NSRect(x: leftInset, y: footer, width: available, height: b.height - footer))
         sidebar.frame = NSRect(
-            x: 10, y: footer + 10, width: outlinePanelWidth, height: max(1, b.height - footer - 20))
+            x: 0, y: footer, width: outlinePanelWidth, height: max(1, b.height - footer))
+        arrangeDirectory()
         outlineDivider.frame = NSRect(
-            x: leftInset - 8, y: footer + 12, width: 8, height: max(1, b.height - footer - 24))
+            x: leftInset - 5, y: footer, width: 10, height: max(1, b.height - footer))
         scroll.isHidden = mode == 2
         preview.web.isHidden = !showsPreview
         divider.isHidden = mode != 1
@@ -306,39 +320,91 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
                 writer.textContainerInset = NSSize(width: inset, height: 31)
             }
             scroll.frame = NSRect(x: leftInset, y: footer, width: left, height: height)
-            if writer.textContainerInset.width != inset {
-                writer.textContainerInset = NSSize(width: inset, height: 31)
+            let finalInset = mode == 3 ? instantInset : inset
+            if writer.textContainerInset.width != finalInset {
+                writer.textContainerInset = NSSize(width: finalInset, height: 31)
             }
         }
         if showsPreview {
             preview.web.frame = NSRect(x: leftInset + left, y: footer, width: available - left, height: height)
+        }
+        // In split view the preview sends its range with user scrolls only.
+        // Programmatic sync and reflow must not take over from the editor.
+        let follow = mode == 2
+        if follow != preview.trackOutline {
+            preview.trackOutline = follow
+            if !follow { setReadingLines(nil) }
         }
         if resizing && mode == 3 && writer.live.enabled {
             writer.pictureHandle.clear()
             writer.highlight()
         }
         if let anchor { restoreEditor(anchor) }
+        if resizing || mode == 2 { writer.motion.realign(writer) }
         divider.frame = NSRect(x: leftInset + left - 6.5, y: footer, width: 13, height: height)
         instantLeft.isHidden = mode != 3
         instantRight.isHidden = mode != 3
         if mode == 3 {
-            instantLeft.frame = NSRect(x: leftInset + inset - 20, y: footer, width: 18, height: height)
-            instantRight.frame = NSRect(x: b.width - inset + 2, y: footer, width: 18, height: height)
+            instantLeft.frame = NSRect(x: leftInset + instantInset - 20, y: footer, width: 18, height: height)
+            instantRight.frame = NSRect(
+                x: leftInset + writingWidth - instantInset + 2, y: footer,
+                width: nativeRails ? 18 : min(18, instantInset - 18), height: height)
         }
+        editorRail.place(over: scroll, inset: mode == 1 ? 7 : 0)
+        previewRail.place(over: preview.web)
+        chapterStrip.arrange()
+        measureEditorRail()
+        arrangePageEdges()
         arrangeStatus()
         quickInsert.schedule()
     }
     func windowDidResize(_ notification: Notification) {
         updateViewSwitcher()
+        let oldHeight = outlineScroll.frame.height
         layout()
+        if outlineScroll.frame.height < oldHeight { revealSelectedHeading() }
         tableEditor.refresh()
     }
-    func windowDidBecomeKey(_ notification: Notification) { layout() }
+    func windowDidBecomeKey(_ notification: Notification) {
+        MusicPulse.shared.refresh()
+        for tab in window?.tabbedWindows ?? [] { tab.tab.accessoryView?.needsDisplay = true }
+        layout()
+        sidebar.scene.reveal()
+        writer.motion.follow(writer)
+    }
+    func windowDidMiniaturize(_ notification: Notification) { MusicPulse.shared.refresh(excluding: self) }
+    func windowDidDeminiaturize(_ notification: Notification) { MusicPulse.shared.refresh() }
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        MusicPulse.shared.refresh()
+        if window?.occlusionState.contains(.visible) == true {
+            sidebar.scene.reveal()
+            writer.motion.follow(writer)
+        } else {
+            writer.motion.cancel()
+            sidebar.scene.pause()
+        }
+    }
     func windowDidResignKey(_ notification: Notification) {
+        chapterStrip.endHover()
+        writer.motion.cancel()
+        outlineMotion.stop()
+        sidebar.scene.leave()
         _ = cancelResize()
+        for edge in [outlineDivider, divider, instantLeft, instantRight] { edge.clearHover() }
+        editorRail.reset()
+        previewRail.reset()
+        outlineRail.reset()
         quickInsert.dismiss()
     }
     func windowWillClose(_ notification: Notification) {
+        chapterStrip.reset()
+        MusicPulse.shared.refresh(excluding: self)
+        writer.motion.cancel()
+        outlineMotion.stop()
+        sidebar.scene.stop()
+        editorRail.reset()
+        previewRail.reset()
+        outlineRail.reset()
         search.dismiss(focus: false)
         codeTools.reset()
         quickInsert.dismiss()
@@ -348,6 +414,7 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         info.popover.close()
         info.reset?.cancel()
         info.announcement = nil
+        info.dismissHint?.cancel()
         loaded = false
         pending?.cancel()
         statsJob?.cancel()
@@ -355,6 +422,7 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         scrollJob?.cancel()
     }
     func loadFile(_ value: String) {
+        chapterStrip.reset()
         search.dismiss(focus: false)
         codeTools.reset()
         quickInsert.dismiss()
@@ -370,21 +438,27 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         statsJob?.cancel()
         writer.live.clearImages()
         readingPosition = nil
+        listLines = []
         lines = Lines(value)
         writer.layoutManager?.allowsNonContiguousLayout = lines.usesViewport
         writer.string = value
         let mark = markForOpening()
+        chapterStrip.loadBookmarks(for: readingKey)
         writer.setSelectedRange(mark?.range(in: value as NSString, lines: lines) ?? NSRange(location: 0, length: 0))
         loaded = true
         preview.folder = doc?.fileURL?.deletingLastPathComponent()
         restyle()
+        MusicPulse.shared.refresh()
         updateStats()
         if editing { window?.makeFirstResponder(writer) } else { window?.makeFirstResponder(preview.web) }
-        if let mark { restorePosition(mark) }
+        if let mark { restorePosition(mark) } else if editing { restoreEditor(.top) }
     }
     func refreshURL() {
         if versions?.archive.folder != DocumentVersions(doc?.fileURL)?.folder { versions?.dismiss() }
-        if let key = ReadingHistory.key(for: doc?.fileURL) { readingKey = key }
+        if let key = ReadingHistory.key(for: doc?.fileURL), key != readingKey {
+            readingKey = key
+            chapterStrip.loadBookmarks(for: key, carrying: true)
+        }
         preview.folder = doc?.fileURL?.deletingLastPathComponent()
         writer.live.clearImages()
         refreshCaption()
@@ -395,21 +469,26 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         guard loaded else { return }
         needsStyle = writer.hasMarkedText()
         guard !needsStyle else { return }
-        scroll.backgroundColor = mode == 3 ? palette.preview : palette.editor
         writer.live.folder = preview.folder
         writer.live.lines = lines
         writer.configure(palette, size: Prefs.size, useMono: Prefs.mono, instant: mode == 3)
+        writer.backgroundColor = contentPaper
     }
     func restyle() {
         guard loaded, let window else { return }
+        chapterStrip.endHover()
+        let preserve =
+            editing && !writer.hasMarkedText() && lines.length > 0 && scroll.contentView.bounds.minY > 0.5
+        let anchor = preserve ? editorAnchor() : nil
         let dark = window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let themeChanged = palette.style != Prefs.theme
         palette = Palette(dark: dark, style: Prefs.theme)
+        if themeChanged { refreshPointers() }
         outlineSearch.refresh()
         if search.visible {
             search.query.refresh()
             search.replacement.refresh()
         }
-        window.backgroundColor = palette.editor
         background.wantsLayer = true
         applyPageColor()
         preview.web.underPageBackgroundColor = palette.preview
@@ -417,16 +496,21 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         tableEditor.restyle()
         versions?.restyle()
         refreshCaption()
+        directoryBar?.toggle.needsDisplay = true
+        for item in window.toolbar?.items ?? [] where item.view is PageButton { item.view?.needsDisplay = true }
         refreshStatus()
-        outlineContent.layer?.backgroundColor = palette.preview.withAlphaComponent(0.62).cgColor
-        outlineTitle.font = writer.typography.prose(13.5, weight: .medium)
-        outlineTitle.textColor = palette.detail
+        sidebar.palette = palette
+        sidebar.needsDisplay = true
+        outlineTitle.needsDisplay = true
+        outlineFind.contentTintColor = palette.detail
+        for edge in [outlineDivider, divider, instantLeft, instantRight] { edge.needsDisplay = true }
         foldAll.contentTintColor = palette.detail
         emptyOutline.textColor = palette.detail
         // reloadData clears the selection during an appearance transition.
-        // Re-select from the caret only after the outline rows have reloaded.
+        // Restore the reading position after the outline rows have reloaded.
         reloadOutline()
         layout()
+        if let anchor { restoreEditor(anchor) }
         render()
     }
     func flushPreview() {
@@ -445,6 +529,7 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
             previewOnly: mode == 2
         ) { [weak self] in
             guard let self else { return }
+            self.chapterStrip.viewportChanged()
             if self.needsPreview {
                 if self.pending == nil { self.flushPreview() }
                 return
@@ -459,6 +544,10 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     func updateStats(deferred: Bool = false) {
         statsJob?.cancel()
         let text = writer.string
+        if text.isEmpty {
+            displayStats(0, 0)
+            return
+        }
         let delay: UInt64 = !deferred ? 0 : (lines.length > 90000 ? 280 : 100)
         statsJob = Task { [weak self] in
             if delay > 0 { try? await Task.sleep(nanoseconds: delay * 1_000_000) }
@@ -498,6 +587,7 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         let selected = writer.selectedRange()
         guard selected.location != NSNotFound, NSMaxRange(selected) <= lines.length else { return }
         let i = lines.index(at: selected.location)
+        preview.pendingItem = mode == 1 && selected.length == 0 && writer.isBlankItem(lines.range(i)) ? i : -1
         let col =
             (writer.string as NSString).substring(
                 with: NSRange(location: lines.start(i), length: selected.location - lines.start(i))
@@ -510,16 +600,19 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
             location.title = "第 \(i+1) 行，第 \(col) 列"
         }
         if info.popover.isShown { updateDetails() }
-        if !sidebar.isHidden { selectHeading(at: i) }
+        updateChapter(at: chapterStrip.readingLine ?? (mode == 2 ? Int(webPosition?.line ?? CGFloat(i)) : i))
     }
     func undoManager(for view: NSTextView) -> UndoManager? { doc?.undoManager }
     func textDidChange(_ notification: Notification) {
         guard loaded else { return }
+        chapterStrip.dismiss()
+        chapterStrip.useSelection()
         codeTools.hide()
         if !tableEditor.writing { tableEditor.finish() }
         writer.pictureHandle.clear()
         contentRevision &+= 1
         let value = writer.string
+        if lines.length == 0 || value.isEmpty { writer.setNeedsDisplay(writer.visibleRect) }
         doc?.file.text = value
         versions?.compare()
         lines = writer.live.consumeIndex(for: value)
@@ -549,15 +642,20 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     }
     func textViewDidChangeSelection(_ notification: Notification) {
         guard loaded, !writer.hasMarkedText() else { return }
+        if editing { chapterStrip.useSelection() }
         quickInsert.schedule()
         writer.updateLineBand()
         writer.pictureHandle.hover(nil)
         checkpointSoon()
         updateLocation()
         if mode == 3 { writer.live.selectionChanged(in: writer) }
+        writer.motion.follow(writer)
     }
     @objc func scrolled() {
         guard loaded else { return }
+        writer.motion.viewportChanged(in: writer)
+        chapterStrip.viewportChanged(scrolled: !arrangingPanes)
+        measureEditorRail(announce: true)
         codeTools.hide()
         quickInsert.schedule()
         if mode == 3 { tableEditor.refreshSoon() }
@@ -598,18 +696,16 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
         webPosition = pin
         preview.scroll(line: pin.line, ratio: pin.ratio)
     }
-    func moveEditor(_ line: CGFloat, _ ratio: CGFloat) {
-        let pin = ReadingMark.Pin(line: line, ratio: ratio)
-        guard loaded, showsPreview, pin.valid(lines) else { return }
+    private func moveEditor(_ pin: ReadingMark.Pin) {
         webPosition = pin
         checkpointSoon()
         guard Prefs.sync else { return }
         if mode == 2 {
             // Defer the mapping until the editor once again has its final width.
-            readingPosition = (line, ratio)
+            readingPosition = (pin.line, pin.ratio)
             return
         }
-        if mode == 1 { alignEditorToPreview(line, ratio) }
+        if mode == 1 { alignEditorToPreview(pin.line, pin.ratio) }
     }
     func alignEditorToPreview(_ line: CGFloat, _ ratio: CGFloat) {
         let limit = writer.bounds.height - scroll.contentSize.height
@@ -628,15 +724,31 @@ final class Workspace: NSWindowController, NSTextViewDelegate, NSWindowDelegate,
     }
     func jump(_ line: Int) {
         guard line >= 0, line < lines.count else { return }
+        let previous = chapter.current.flatMap { index in
+            headings.indices.contains(index) && headingQuery.isEmpty ? headingRow(at: headings[index].line) : nil
+        }
+        endChapterSearch()
         syncPause = ProcessInfo.processInfo.systemUptime + 0.18
         let offset = lines.start(line)
+        if mode == 2 { webPosition = ReadingMark.Pin(line: CGFloat(line), ratio: 0) }
         writer.setSelectedRange(NSRange(location: offset, length: 0))
+        updateChapter(at: line)
         readingPosition = nil
         if editing { window?.makeFirstResponder(writer) }
+        // In a long manuscript the clip view can still be sized from an
+        // estimate. Let TextKit reveal the target glyph first, then align
+        // the heading using the updated height rather than the old limit.
+        if editing, lines.usesViewport, offset < lines.length {
+            let target = NSRange(location: offset, length: 1)
+            writer.layoutManager?.ensureLayout(forCharacterRange: target)
+            writer.scrollRangeToVisible(target)
+        }
         let y = writer.verticalOffset(for: offset)
         scroll.contentView.scroll(
             to: NSPoint(x: 0, y: min(max(0, writer.bounds.height - scroll.contentSize.height), y)))
         scroll.reflectScrolledClipView(scroll.contentView)
+        chapterStrip.useSelection()
         preview.scroll(line: CGFloat(line), ratio: 0, force: true)
+        outlineMotion.land(in: self, from: previous)
     }
 }

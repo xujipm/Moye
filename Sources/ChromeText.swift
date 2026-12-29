@@ -43,9 +43,10 @@ import CoreText
     }
 }
 
-final class StatusItem: NSButton {
+final class StatusItem: InkButton {
     var inkAlignment: NSTextAlignment = .center
     override func draw(_ dirtyRect: NSRect) {
+        drawFeedback()
         let color = contentTintColor ?? .secondaryLabelColor
         let width: CGFloat = image == nil ? 0 : 16
         let gap: CGFloat = width == 0 || title.isEmpty ? 0 : 7
@@ -73,8 +74,5 @@ final class StatusItem: NSButton {
         ChromeText.draw(
             title, in: area, font: font, color: isHighlighted ? .labelColor : color,
             alignment: image == nil ? inkAlignment : .left, kern: 0.15)
-    }
-    override func resetCursorRects() {
-        if isEnabled { addCursorRect(bounds, cursor: .pointingHand) }
     }
 }

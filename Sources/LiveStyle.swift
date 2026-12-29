@@ -11,7 +11,7 @@ import AppKit
     private var fixed: NSFont { view.typography.fixed(size * 0.91) }
     private static let heading = try! NSRegularExpression(pattern: #"^ {0,3}(#{1,6})(?:[ \t]+|$)"#)
     private static let quote = try! NSRegularExpression(pattern: #"^ {0,3}(?:>[ \t]?)+"#)
-    private static let list = try! NSRegularExpression(
+    static let list = try! NSRegularExpression(
         pattern: #"^([ \t]*)([-+*]|\d+[.)])[ \t]+(?:\[([ xX])\](?:[ \t]+|$))?"#)
     private static let rule = try! NSRegularExpression(pattern: #"^ {0,3}(?:([-*_])(?:[ \t]*\1){2,})[ \t]*$"#)
     private static let inlineOptions = AttributedString.MarkdownParsingOptions(
@@ -59,13 +59,16 @@ import AppKit
                 } else if prefix.count == text.count {
                     reserve(27)
                 } else {
-                    paragraph.minimumLineHeight = max(29, size * 1.55)
+                    paragraph.minimumLineHeight = max(31, size * 1.65)
                     marker(NSRange(location: 0, length: prefix.utf16.count), in: result, active: false)
                     result.addAttributes(
                         [
-                            .font: NSFont.systemFont(ofSize: size * 0.78, weight: .medium),
-                            .foregroundColor: colors.detail,
+                            .font: view.typography.fixed(size * 0.76, weight: .medium),
+                            .foregroundColor: colors.accent,
                         ], range: all)
+                    let language = NSRange(location: prefix.utf16.count, length: line.length - prefix.utf16.count)
+                    result.addAttributes(
+                        [.backgroundColor: colors.inline, .moyeCodeLanguage: true], range: language)
                 }
             }
             return result
@@ -98,12 +101,20 @@ import AppKit
         var font = view.baseFont
         if let match = Self.heading.firstMatch(in: text, range: line) {
             let level = match.range(at: 1).length
-            let scale: [CGFloat] = [1.9, 1.48, 1.27, 1.14, 1.06, 1]
-            font = view.typography.prose(round(size * scale[level - 1]), weight: level < 3 ? .semibold : .medium)
+            let heading = colors.theme.heading
+            let points = max(level == 6 ? 11 : 12, round(size * colors.theme.headingScale(level)))
+            font =
+                level < 4
+                ? view.typography.headline(points, weight: level < 3 ? .bold : .semibold)
+                : view.typography.prose(points, weight: colors.theme.literary ? .regular : .medium)
+            if heading.tracking > 0 {
+                result.addAttribute(.kern, value: font.pointSize * heading.tracking, range: line)
+            }
             result.addAttribute(.font, value: font, range: all)
-            result.addAttribute(.foregroundColor, value: colors.title, range: all)
-            paragraph.paragraphSpacingBefore = index > 0 ? 9 : 0
-            paragraph.paragraphSpacing = 6
+            result.addAttribute(.foregroundColor, value: colors.headingInk(level), range: all)
+            let before: CGFloat = level <= 2 ? 0.85 : level == 3 ? 0.55 : 0.22
+            paragraph.paragraphSpacingBefore = index > 0 ? round(size * before) : 0
+            paragraph.paragraphSpacing = round(size * (level <= 2 ? 0.32 : level == 3 ? 0.22 : 0.12))
             marker(match.range, in: result, active: active)
             offset = match.range.length
         } else if let match = Self.quote.firstMatch(in: text, range: line) {
@@ -150,8 +161,8 @@ import AppKit
                 }
                 marker(m.range, in: result, active: false)
             } else {
-                paragraph.headIndent = indent + size * 1.55
-                result.addAttribute(.foregroundColor, value: colors.accent, range: m.range)
+                paragraph.headIndent = view.listIndent(s.substring(with: m.range), available: width)
+                result.addAttribute(.foregroundColor, value: colors.symbol, range: m.range)
             }
             offset = m.range.length
         } else if !active, let ref = PictureReference(text) {

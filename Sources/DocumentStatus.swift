@@ -5,6 +5,8 @@ import AppKit
     var words = 0, chars = 0
     var announcement: String?
     var reset: DispatchWorkItem?
+    let syncHint = NSTextField(labelWithString: "")
+    var dismissHint: DispatchWorkItem?
     let popover = NSPopover()
     var details: [NSTextField] = []
     init() {
@@ -47,8 +49,6 @@ extension Workspace {
     var encodingLabel: String { doc?.file.encoding == .utf8 ? "UTF-8" : "UTF-16" }
     var endingLabel: String { doc?.file.eol == "\r\n" ? "CRLF" : doc?.file.eol == "\r" ? "CR" : "LF" }
     func setupStatus() {
-        statusRule.boxType = .separator
-        background.addSubview(statusRule)
         for button in [status, location, syncButton] {
             button.isBordered = false
             button.refusesFirstResponder = true
@@ -59,7 +59,17 @@ extension Workspace {
             background.addSubview(button)
         }
         location.inkAlignment = .right
+        chapter.isBordered = false
+        chapter.refusesFirstResponder = true
+        chapter.target = self
+        chapter.action = #selector(showChapters)
+        background.addSubview(chapter)
         syncButton.action = #selector(toggleSync)
+        info.syncHint.alignment = .center
+        info.syncHint.font = .systemFont(ofSize: 11.5)
+        info.syncHint.isHidden = true
+        info.syncHint.setAccessibilityElement(false)
+        background.addSubview(info.syncHint)
         refreshStatus()
     }
     func arrangeStatus() {
@@ -67,33 +77,35 @@ extension Workspace {
         let elegant = Prefs.elegant
         let height = statusHeight
         let pad: CGFloat = 18
-        let half = min(245, width / 2 - 55)
         status.isHidden = !statusShown
-        statusRule.isHidden = !statusShown
-        statusRule.alphaValue = elegant ? 0.35 : 0.62
-        statusRule.frame = NSRect(x: 0, y: height - 1, width: width, height: 1)
-        status.inkAlignment = elegant ? .center : .left
-        let buttonHalf =
-            (info.announcement != nil || lastPreviewError != nil)
-            ? half
-            : min(
-                half,
-                max(48, ceil((status.title as NSString).size(withAttributes: [.font: status.font!]).width / 2) + 10)
-            )
-        status.frame =
-            elegant
-            ? NSRect(x: width / 2 - buttonHalf, y: 0, width: 2 * buttonHalf, height: height)
-            : NSRect(x: pad, y: 0, width: max(1, width - 304), height: height)
+        status.inkAlignment = .left
+        chapter.isHidden = !statusShown || !elegant || !sidebar.isHidden || headings.count < 2
+        let chapterWidth = min(248, max(76, chapter.measuredWidth), floor(width * 0.26))
+        chapter.frame = NSRect(x: pad - 6, y: 0, width: chapterWidth, height: height)
         syncButton.isHidden = !statusShown || mode != 1
-        let actionWidth: CGFloat = elegant ? 32 : 84
-        syncButton.frame = NSRect(
-            x: width - pad - actionWidth + (elegant ? 6 : 0), y: 0, width: actionWidth, height: height)
+        syncButton.frame = NSRect(x: width - 96, y: 0, width: 84, height: height)
+        if elegant {
+            let inset = min(42, max(24, writer.textContainerInset.width))
+            let x = chapter.isHidden ? leftInset + inset : chapter.frame.maxX + 18
+            let maxX = syncButton.isHidden ? width - pad : syncButton.frame.minX - 12
+            let measured = ceil((status.title as NSString).size(withAttributes: [.font: status.font!]).width)
+            status.frame = NSRect(x: x, y: 0, width: max(1, min(maxX - x, max(72, measured + 16))), height: height)
+        } else {
+            status.frame = NSRect(x: pad, y: 0, width: max(1, width - 304), height: height)
+        }
+        let hint = info.syncHint
+        let hintX = max(status.frame.maxX + 6, floor((width + leftInset - 140) / 2))
+        hint.frame = NSRect(x: hintX, y: round((height - hint.fittingSize.height) / 2), width: 140,
+                            height: hint.fittingSize.height)
+        hint.isHidden = !elegant || hint.stringValue.isEmpty || syncButton.isHidden
+            || hint.frame.maxX > syncButton.frame.minX || info.announcement != nil || lastPreviewError != nil
         location.isHidden = !statusShown || elegant
         location.frame = NSRect(x: width - pad - 156 - (mode == 1 ? 102 : 0), y: 0, width: 156, height: height)
         if !statusShown && info.popover.isShown { info.popover.close() }
     }
     func refreshStatus() {
         let elegant = Prefs.elegant
+        chapter.font = writer.typography.prose(palette.theme.literary ? 13 : 12)
         let tint = palette.detail
         location.contentTintColor = tint
         status.contentTintColor = tint
@@ -109,13 +121,27 @@ extension Workspace {
         location.toolTip = "查看文稿信息"
         let label = Prefs.sync ? "同步滚动" : "独立滚动"
         syncButton.image = symbol(Prefs.sync ? "link" : "link.badge.plus", label)
-        syncButton.title = elegant ? "" : label
-        syncButton.imagePosition = elegant ? .imageOnly : .imageLeading
+        syncButton.title = label
+        syncButton.imagePosition = .imageLeading
+        info.syncHint.textColor = palette.accent
         syncButton.contentTintColor = Prefs.sync ? palette.accent.withAlphaComponent(0.82) : tint
         syncButton.toolTip = (Prefs.sync ? "改为独立滚动" : "同步两栏滚动") + "  ⌥⌘S"
         syncButton.setAccessibilityLabel(label)
         arrangeStatus()
         if info.popover.isShown { updateDetails() }
+    }
+    func showSyncHint() {
+        guard statusShown && mode == 1 && Prefs.elegant else { return }
+        info.dismissHint?.cancel()
+        info.syncHint.stringValue = Prefs.sync ? "两栏已同步" : "两栏可分别滚动"
+        arrangeStatus()
+        InkMotion.fadeIn(info.syncHint)
+        let clear = DispatchWorkItem { [weak self] in
+            self?.info.syncHint.stringValue = ""
+            self?.info.syncHint.isHidden = true
+        }
+        info.dismissHint = clear
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: clear)
     }
     func announce(_ text: String, seconds: TimeInterval = 2) {
         info.reset?.cancel()

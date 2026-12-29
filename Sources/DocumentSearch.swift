@@ -7,7 +7,7 @@ import WebKit
     unowned let owner: Workspace
     let query = SearchField("在文稿中查找")
     let replacement = SearchField("替换为", icon: "arrow.triangle.2.circlepath")
-    let previous = NSButton(), next = NSButton(), expand = NSButton(), close = NSButton(),
+    let previous = InkButton(), next = InkButton(), expand = InkButton(), close = InkButton(),
         sensitivity = StatusItem()
     let replaceOne = StatusItem(), replaceAll = StatusItem()
     private(set) var results = [NSRange]()
@@ -109,20 +109,21 @@ import WebKit
     }
     override func draw(_ dirtyRect: NSRect) {
         let palette = owner.palette
-        let box = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 8.5), xRadius: 13, yRadius: 13)
+        let radius = palette.theme.radius.field + 3
+        let box = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 8.5), xRadius: radius, yRadius: radius)
         palette.preview.setFill()
         box.fill()
         palette.accent.withAlphaComponent(palette.dark ? 0.065 : 0.032).setFill()
         box.fill()
         let active = query.hasFocus || replacement.hasFocus
-        (active ? palette.accent.withAlphaComponent(0.36) : NSColor.labelColor.withAlphaComponent(0.14)).setStroke()
+        (active ? palette.accent.withAlphaComponent(0.64) : palette.hairline).setStroke()
         box.stroke()
         if matchCase {
             palette.accent.withAlphaComponent(0.13).setFill()
             NSBezierPath(roundedRect: sensitivity.frame.insetBy(dx: 0, dy: 3), xRadius: 6, yRadius: 6).fill()
         }
         if expanded {
-            NSColor.labelColor.withAlphaComponent(0.085).setFill()
+            palette.detail.withAlphaComponent(0.18).setFill()
             NSRect(x: 31, y: 46, width: bounds.width - 46, height: 1).fill()
         }
         ChromeText.draw(

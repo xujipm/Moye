@@ -3,6 +3,23 @@ import PDFKit
 import UniformTypeIdentifiers
 import WebKit
 
+enum ExportFormat: Int {
+    case html, pdf, png
+
+    var type: UTType {
+        switch self {
+        case .html: return .html
+        case .pdf: return .pdf
+        case .png: return .png
+        }
+    }
+    var footerKey: String { "exportFooter." + type.identifier }
+    var footer: PageTheme? {
+        guard self != .html, let key = Prefs.defaults.string(forKey: footerKey) else { return nil }
+        return PageTheme(rawValue: key)
+    }
+}
+
 extension Workspace {
     @objc func insertPhoto() {
         let panel = NSOpenPanel()
@@ -65,36 +82,44 @@ extension Workspace {
         pop(menu)
     }
     static func outputs(_ menu: NSMenu) {
-        menu.command("导出 HTML…", #selector(exportFile), "h", [.command, .shift], tag: 0)
-        menu.command("导出 PDF…", #selector(exportFile), "p", [.command, .shift], tag: 1)
+        menu.command("导出 HTML…", #selector(exportFile), "h", [.command, .shift], tag: ExportFormat.html.rawValue)
+        menu.command("导出 PDF…", #selector(exportFile), "p", [.command, .shift], tag: ExportFormat.pdf.rawValue)
+        menu.command("导出 PNG 长图…", #selector(exportFile), "e", [.command, .shift], tag: ExportFormat.png.rawValue)
         menu.divider()
         menu.command("打印…", #selector(printPreview), "p")
     }
     var baseName: String { doc?.fileURL?.deletingPathExtension().lastPathComponent ?? "未命名" }
     @objc func exportFile(_ sender: NSMenuItem) {
-        guard preview.ready else { return }
-        let pdf = sender.tag == 1
+        guard preview.ready, let window, let format = ExportFormat(rawValue: sender.tag) else { return }
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = baseName + (pdf ? ".pdf" : ".html")
-        panel.allowedContentTypes = pdf ? [.pdf] : [.html]
+        panel.nameFieldStringValue = baseName + "." + (format.type.preferredFilenameExtension ?? "html")
+        panel.allowedContentTypes = [format.type]
         panel.isExtensionHidden = false
         panel.canCreateDirectories = true
-        panel.beginSheetModal(for: window!) { [weak self] result in
+        let picker = format == .html ? nil : ExportFooterPicker(selection: format.footer)
+        panel.accessoryView = picker
+        panel.beginSheetModal(for: window) { [weak self] result in
             guard result == .OK, let self, let url = panel.url else { return }
+            let chosen = picker?.selection
             Task { @MainActor in
-                do { try await self.export(to: url, pdf: pdf) } catch { NSApp.presentError(error) }
+                do {
+                    try await self.export(to: url, format: format, footer: chosen)
+                } catch { NSApp.presentError(error) }
             }
         }
     }
-    func export(to url: URL, pdf: Bool) async throws {
+    func export(to url: URL, format: ExportFormat, footer: PageTheme? = nil) async throws {
         render(forExport: true)
         let html = try await preview.export(title: baseName)
-        if pdf {
-            let data = try await Pagination().make(html)
-            try data.write(to: url, options: .atomic)
-        } else {
-            try html.write(to: url, atomically: true, encoding: .utf8)
+        let data: Data
+        switch format {
+        case .html: data = Data(html.utf8)
+        case .pdf: data = try await Pagination().make(html, footer: footer)
+        case .png: data = try await Pagination().image(html, footer: footer)
         }
+        try data.write(to: url, options: .atomic)
+        // A cancelled or failed save must not change the next panel.
+        if format != .html { Prefs.defaults.set(footer?.rawValue, forKey: format.footerKey) }
     }
     @objc func printPreview() {
         render(forExport: true)

@@ -2,6 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import '../Vendor/render.min.js'
 const render=globalThis.moyeRender
+test('item lines agree in source and split views, ignoring rules and fenced examples',()=>{
+  const source=['# 旅程','','- 山水','    - [x] 子项','','12. 收笔','','~~~md','- 例子','~~~','','---','','- '].join('\n')
+  const structure=globalThis.moyeStructure(source)
+  assert.deepEqual(structure.items,[2,3,5,13])
+  const out=render(source)
+  assert.deepEqual(out.items,structure.items)
+  assert.deepEqual(out.headings,structure.headings)
+})
 test('image widths preserve alt text and leave scale controls off unsupported references',()=>{
   const html=render('# 图\n\n![海边🌊|320](coast.png "原图")').html
   assert.match(html,/width="320"/)

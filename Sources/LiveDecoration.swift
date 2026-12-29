@@ -79,15 +79,16 @@ struct LiveTableRow {
         let step = rect.width / CGFloat(cells.count)
         if header {
             colors.tint.setFill()
+            let radius = min(10, colors.theme.radius.block)
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: rect).addClip()
             NSBezierPath(
-                roundedRect: NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height + 8),
-                xRadius: 8, yRadius: 8
+                roundedRect: NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height + radius),
+                xRadius: radius, yRadius: radius
             ).fill()
             NSGraphicsContext.restoreGraphicsState()
         }
-        colors.line.setFill()
+        (header && colors.theme == .paper ? colors.seal.withAlphaComponent(0.44) : colors.line).setFill()
         NSRect(x: rect.minX, y: rect.maxY - 1, width: rect.width, height: 1).fill()
         for (column, cell) in cells.enumerated() {
             cell.draw(
@@ -148,14 +149,22 @@ extension LiveMarkdown {
     }
 
     func pictureHit(_ point: NSPoint, view: WritingView) -> PictureHit? {
+        pointerHit(point, view: view).photo
+    }
+    func pointerHit(_ point: NSPoint, view: WritingView) -> (photo: PictureHit?, action: Bool) {
         var found: PictureHit?
+        var action = false
         decorations(in: view, rect: NSRect(x: point.x, y: point.y, width: 1, height: 1)) { item, line, start in
+            if case .task(_, let indent) = item {
+                action = taskBox(line, indent: indent, size: view.fontSize + 1).insetBy(dx: -4, dy: -4).contains(
+                    point)
+            }
             guard case .photo(let image, let size) = item else { return }
             let box = NSRect(
                 x: line.midX - size.width / 2, y: line.minY + 5, width: size.width, height: size.height)
             if box.contains(point) { found = PictureHit(line: lines.index(at: start), image: image, rect: box) }
         }
-        return found
+        return (found, action)
     }
 
     private func taskBox(_ rect: NSRect, indent: CGFloat, size: CGFloat) -> NSRect {
@@ -166,30 +175,42 @@ extension LiveMarkdown {
     // system selection and the insertion caret keep their contrast.
     func drawBackground(in view: WritingView, rect: NSRect) {
         let colors = view.palette
+        let radius = colors.theme.radius.block
         decorations(in: view, rect: rect.intersection(view.visibleRect)) { item, line, start in
             switch item {
             case .quote:
                 colors.tint.setFill()
                 NSGraphicsContext.saveGraphicsState()
                 NSBezierPath(rect: line).addClip()
-                NSBezierPath(
-                    roundedRect: NSRect(x: line.minX - 8, y: line.minY, width: line.width + 8, height: line.height),
-                    xRadius: 7, yRadius: 7
-                ).fill()
+                let shift: CGFloat = colors.theme == .jade ? 0 : radius
+                let box = NSRect(x: line.minX - shift, y: line.minY, width: line.width + shift, height: line.height)
+                NSBezierPath(roundedRect: box, xRadius: radius, yRadius: radius).fill()
                 NSGraphicsContext.restoreGraphicsState()
-                colors.accent.setFill()
-                NSRect(x: line.minX, y: line.minY, width: 2, height: line.height).fill()
+                colors.seal.setFill()
+                switch colors.theme {
+                case .paper:
+                    for dx: CGFloat in [0, 3] {
+                        NSRect(x: line.minX + dx, y: line.minY, width: 1, height: line.height).fill()
+                    }
+                case .jade:
+                    let mark = NSRect(
+                        x: line.minX + 7, y: line.minY + 9, width: 2, height: max(2, line.height - 18))
+                    NSBezierPath(roundedRect: mark, xRadius: 1, yRadius: 1).fill()
+                default:
+                    NSRect(x: line.minX, y: line.minY, width: 2, height: line.height).fill()
+                }
             case .code:
                 colors.codePaper.setFill()
                 let n = lines.index(at: start)
                 if blocks[n] == .fence {
                     let opening = blocks[n - 1] != .code && (blocks[n + 1] == .code || blocks[n - 1] != .fence)
                     let rounded = NSRect(
-                        x: line.minX, y: line.minY - (opening ? 0 : 10), width: line.width, height: line.height + 10
+                        x: line.minX, y: line.minY - (opening ? 0 : radius), width: line.width,
+                        height: line.height + radius
                     )
                     NSGraphicsContext.saveGraphicsState()
                     NSBezierPath(rect: line).addClip()
-                    NSBezierPath(roundedRect: rounded, xRadius: 10, yRadius: 10).fill()
+                    NSBezierPath(roundedRect: rounded, xRadius: radius, yRadius: radius).fill()
                     NSGraphicsContext.restoreGraphicsState()
                 } else {
                     line.fill()
@@ -208,7 +229,8 @@ extension LiveMarkdown {
                 let box = NSRect(
                     x: line.midX - target.width / 2, y: line.minY + 5, width: target.width, height: target.height)
                 NSGraphicsContext.saveGraphicsState()
-                NSBezierPath(roundedRect: box, xRadius: 9, yRadius: 9).addClip()
+                let radius = colors.theme.radius.block
+                NSBezierPath(roundedRect: box, xRadius: radius, yRadius: radius).addClip()
                 if let image = images.object(forKey: photo.url as NSURL) {
                     image.draw(
                         in: box, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
@@ -226,7 +248,8 @@ extension LiveMarkdown {
             case .quote, .code: break
             case .rule:
                 colors.line.setFill()
-                NSRect(x: line.minX, y: round(line.midY), width: line.width, height: 1).fill()
+                let inset = line.width * colors.theme.ruleInset
+                NSRect(x: line.minX + inset, y: round(line.midY), width: line.width - 2 * inset, height: 1).fill()
             case .bullet(let indent):
                 colors.accent.setFill()
                 NSBezierPath(
@@ -234,7 +257,9 @@ extension LiveMarkdown {
                 ).fill()
             case .task(let done, let indent):
                 let box = taskBox(line, indent: indent, size: size)
-                let path = NSBezierPath(roundedRect: box.insetBy(dx: 0.8, dy: 0.8), xRadius: 4, yRadius: 4)
+                let radius = size * colors.theme.radius.task
+                let path = NSBezierPath(
+                    roundedRect: box.insetBy(dx: 0.8, dy: 0.8), xRadius: radius, yRadius: radius)
                 if done {
                     colors.accent.setFill()
                     path.fill()

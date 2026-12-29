@@ -32,6 +32,9 @@ extension Workspace {
         panel.title = photo.url.lastPathComponent
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
+        #if INTEGRATION
+            Integration.keepOffscreen(panel)
+        #endif
         let root = SheetSurface(frame: panel.contentView!.bounds)
         let colors = (parent.windowController as? Workspace)?.palette
         root.color = colors?.preview ?? .windowBackgroundColor

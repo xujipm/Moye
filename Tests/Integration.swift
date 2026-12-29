@@ -5,6 +5,20 @@ import WebKit
 @MainActor enum Integration {
     static var failures = 0
     static var count = 0
+    // WebKit still needs a real window and a view hierarchy. Keep them
+    // invisible even if AppKit constrains a sheet to the visible desktop.
+    static func keepOffscreen(_ window: NSWindow) {
+        guard NSApp.activationPolicy() == .prohibited, !NSApp.isActive else { exit(2) }
+        window.isRestorable = false
+        window.ignoresMouseEvents = true
+        window.alphaValue = 0
+        window.hasShadow = false
+        window.animationBehavior = .none
+        window.isExcludedFromWindowsMenu = true
+        window.collectionBehavior = [.transient, .ignoresCycle]
+        let right = NSScreen.screens.map(\.frame.maxX).max() ?? 8192
+        window.setFrameOrigin(NSPoint(x: right + 128, y: 0))
+    }
     static func check(_ passed: Bool, _ title: String) {
         count += 1
         if !passed { failures += 1 }
@@ -42,6 +56,8 @@ import WebKit
     }
     static func run() async {
         do {
+            check(
+                NSApp.activationPolicy() == .prohibited && !NSApp.isActive, "tests cannot activate the application")
             if let stage = ProcessInfo.processInfo.environment["MOYE_HISTORY_TEST"] {
                 try await verifyHistory(stage)
                 print("HISTORY", stage, count, "FAILED", failures)
@@ -68,6 +84,7 @@ import WebKit
             try fm.copyItem(at: Asset.url("coast.png"), to: dir.appendingPathComponent("coast.png"))
             let docs = NSDocumentController.shared
             if ProcessInfo.processInfo.environment["MOYE_WIDGET_TEST"] != "1" {
+                try await verifyChapterStrip(dir)
                 try await verifyIteration(dir)
                 if ProcessInfo.processInfo.environment["MOYE_ITER_TEST"] == "1" {
                     print("TOTAL", count, "FAILED", failures)
@@ -75,6 +92,7 @@ import WebKit
                     exit(failures == 0 ? 0 : 1)
                 }
             }
+            try await verifyExport(dir)
             verifyUpdateMenu()
             try await verifyTable(dir)
             try await verifyPictures(dir)
@@ -272,12 +290,12 @@ import WebKit
             check(reopened.file.text == editor.string, "reopen persisted Markdown")
             reopened.close()
             let html = dir.appendingPathComponent("export.html")
-            try await w.export(to: html, pdf: false)
+            try await w.export(to: html, format: .html)
             let exported = try String(contentsOf: html, encoding: .utf8)
             check(exported.contains("data:image/png;base64,") && !exported.contains("<script"), "portable HTML")
             check(exported.contains("写作试验") && !exported.contains(dir.path), "export current source")
             let pdf = dir.appendingPathComponent("export.pdf")
-            try await w.export(to: pdf, pdf: true)
+            try await w.export(to: pdf, format: .pdf)
             let pdfDoc = PDFDocument(url: pdf)
             print("PDF", pdfDoc?.pageCount ?? -1, pdfDoc?.string?.prefix(80) ?? "empty")
             check(
@@ -327,8 +345,6 @@ import WebKit
             check(zip(positions, positions.dropFirst()).allSatisfy { $0 < $1 }, "continuous scroll forward")
             w.scroll.contentView.scroll(to: .zero)
             await pause()
-            w.window?.orderFrontRegardless()
-            await pause(180)
             for _ in 0..<12 {
                 if try await p.run("return document.hidden") as? Bool == false { break }
                 await pause(80)
@@ -355,13 +371,13 @@ import WebKit
             }
             check(w.scroll.contentView.bounds.minY < 2, "refocusing reconciles an undelivered web scroll")
             let pdf2 = dir.appendingPathComponent("multi.pdf")
-            try await w.export(to: pdf2, pdf: true)
+            try await w.export(to: pdf2, format: .pdf)
             let longPDF = PDFDocument(url: pdf2)
             check(
                 (longPDF?.pageCount ?? 0) > 3 && longPDF?.string?.contains("85") == true,
                 "multi-page PDF \(longPDF?.pageCount ?? 0) pages")
             w.setMode(0)
-            try await w.export(to: dir.appendingPathComponent("hidden.html"), pdf: false)
+            try await w.export(to: dir.appendingPathComponent("hidden.html"), format: .html)
             check(
                 try String(contentsOf: dir.appendingPathComponent("hidden.html"), encoding: .utf8).contains(
                     "第 85 节"), "export with hidden preview")

@@ -3,7 +3,7 @@ import AppKit
 private final class InsertList: NSView {
     override var isFlipped: Bool { true }
 }
-private final class InsertRow: NSButton {
+private final class InsertRow: InkButton {
     var pick: ((Int) -> Void)?
     var colors = Palette(dark: false, style: "jade")
     var chosen = false { didSet { needsDisplay = true } }
@@ -24,7 +24,8 @@ private final class InsertRow: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         if chosen {
             colors.selected.setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 7, yRadius: 7).fill()
+            let radius = colors.theme.radius.field
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: radius, yRadius: radius).fill()
         }
         let ink = chosen ? colors.accent : colors.text
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium).applying(
@@ -38,18 +39,27 @@ private final class InsertRow: NSButton {
         }
         let left: CGFloat = icon.isEmpty ? 14 : 40
         let row = NSRect(x: left, y: 0, width: max(0, bounds.width - left - 15), height: bounds.height)
-        let hint = NSFont.systemFont(ofSize: 12)
+        let hint = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         let hintWidth = min(
-            row.width * 0.5, ceil((shortcut as NSString).size(withAttributes: [.font: hint]).width) + 2)
+            row.width * 0.5, ceil((shortcut as NSString).size(withAttributes: [.font: hint]).width) + 12)
         let labelBox = NSRect(
             x: left, y: 0, width: row.width - (shortcut.isEmpty ? 0 : hintWidth + 8), height: row.height)
+        let face = (window?.windowController as? Workspace)?.writer.typography
+        let weight: NSFont.Weight = chosen ? .medium : .regular
+        let labelFont =
+            face?.prose(colors.theme.literary ? 14 : 13.5, weight: weight)
+            ?? .systemFont(ofSize: 13.5, weight: weight)
         ChromeText.draw(
-            name, in: labelBox, font: .systemFont(ofSize: 13.5, weight: chosen ? .medium : .regular), color: ink,
+            name, in: labelBox, font: labelFont, color: ink,
             alignment: .left)
         if !shortcut.isEmpty {
+            let badge = NSRect(x: row.maxX - hintWidth, y: row.midY - 9, width: hintWidth, height: 18)
+            (chosen ? colors.preview : colors.tint).setFill()
+            let r = colors.theme.radius.tag
+            NSBezierPath(roundedRect: badge, xRadius: r, yRadius: r).fill()
             ChromeText.draw(
-                shortcut, in: NSRect(x: row.maxX - hintWidth, y: 0, width: hintWidth, height: row.height),
-                font: hint, color: chosen ? ink : colors.detail, alignment: .right)
+                shortcut, in: badge.insetBy(dx: 3, dy: 0), font: hint,
+                color: chosen ? ink : colors.detail)
         }
     }
 }
@@ -61,7 +71,7 @@ final class QuickInsert: NSView {
     unowned let owner: Workspace
     private let scroll = NSScrollView()
     private let list = InsertList()
-    private let tail = NSButton()
+    private let tail = InkButton()
     private var buttons = [InsertRow]()
     private var queued = false
     private var origin: Int?
@@ -386,6 +396,14 @@ final class QuickInsert: NSView {
         return true
     }
     private var gridSize: NSSize { NSSize(width: (bounds.width - 24) / 8, height: (bounds.height - 68) / 6) }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if mode == .dimensions {
+            addCursorRect(
+                NSRect(x: 12, y: 31, width: bounds.width - 24, height: bounds.height - 68),
+                cursor: InkCursor.action)
+        }
+    }
     private func updateGrid(_ e: NSEvent) -> Bool {
         guard mode == .dimensions else { return false }
         let p = convert(e.locationInWindow, from: nil)
@@ -398,7 +416,8 @@ final class QuickInsert: NSView {
     override func mouseMoved(with event: NSEvent) { _ = updateGrid(event) }
     override func mouseDown(with event: NSEvent) { if updateGrid(event) { accept() } }
     override func draw(_ dirtyRect: NSRect) {
-        let box = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.6, dy: 0.6), xRadius: 13, yRadius: 13)
+        let radius = colors.theme.radius.field + 3
+        let box = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.6, dy: 0.6), xRadius: radius, yRadius: radius)
         colors.preview.setFill()
         box.fill()
         colors.detail.withAlphaComponent(0.24).setStroke()

@@ -3,6 +3,7 @@ import AppKit
 extension NSAttributedString.Key {
     static let moyeHidden = NSAttributedString.Key("Moye.hiddenDelimiter")
     static let moyeBlock = NSAttributedString.Key("Moye.block")
+    static let moyeCodeLanguage = NSAttributedString.Key("Moye.codeLanguage")
 }
 
 /// Only presentation attributes change. The text system, find bar, undo manager

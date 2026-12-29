@@ -5,7 +5,27 @@ private typealias ID = NSToolbarItem.Identifier
 private let ids = [
     "outline", "heading", "bold", "italic", "strike", "code", "list", "link", "photo", "layout", "theme", "export",
 ].map { ID($0) }
+private let modeImages = [
+    "rectangle.lefthalf.filled", "rectangle.split.2x1", "rectangle.righthalf.filled", "square.and.pencil",
+]
 extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
+    @objc func newTab(_ sender: Any?) {
+        guard let window else { return }
+        do {
+            let document = try NSDocumentController.shared.openUntitledDocumentAndDisplay(false)
+            if document.windowControllers.isEmpty { document.makeWindowControllers() }
+            if let next = document.windowControllers.first?.window, window.tabbedWindows?.contains(next) != true {
+                window.addTabbedWindow(next, ordered: .above)
+            }
+            document.showWindows()
+        } catch {
+            #if INTEGRATION
+                Integration.check(false, "create tab \(error)")
+            #else
+                NSApp.presentError(error)
+            #endif
+        }
+    }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         if Prefs.elegant {
             return [ids[0], .flexibleSpace, ID("documentName"), .flexibleSpace, ids[9], ID("more")]
@@ -35,40 +55,43 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
             refreshCaption()
             return item
         }
-        if id == ID("more") {
-            let more = NSToolbarItem(itemIdentifier: id)
-            more.label = "更多"
-            more.toolTip = "设置、外观与导出"
-            more.target = self
-            more.action = #selector(moreActions)
-            more.isBordered = false
-            more.image = symbol("ellipsis", "更多操作")
-            more.visibilityPriority = .high
-            return more
+        if Prefs.elegant && (id == ids[0] || id == ids[9] || id == ID("more")) {
+            let kind: PageButton.Kind = id == ids[0] ? .outline : id == ids[9] ? .pages : .more
+            let item = NSToolbarItem(itemIdentifier: id)
+            let button = PageButton(kind: kind, owner: self)
+            item.label = button.toolTip ?? ""
+            item.isBordered = false
+            item.visibilityPriority = .high
+            item.autovalidates = false
+            item.view = kind == .outline ? DirectoryBar(button) : button
+            item.target = self
+            item.action = button.action
+            if kind == .outline {
+                outlineButton = item
+                item.isNavigational = true
+            }
+            if kind == .pages { viewPicker = button }
+            return item
         }
         if id == ids[9] {
             let labels = LayoutPreferences.modes
             let group = NSToolbarItemGroup(
                 itemIdentifier: id,
-                images: zip(
-                    [
-                        "rectangle.lefthalf.filled", "rectangle.split.2x1", "rectangle.righthalf.filled",
-                        "wand.and.stars",
-                    ], labels
-                ).map { symbol($0, $1) }, selectionMode: .selectOne, labels: labels, target: self,
+                images: zip(modeImages, labels).map { symbol($0, $1) }, selectionMode: .selectOne, labels: labels,
+                target: self,
                 action: #selector(viewChanged))
             group.label = "视图"
             group.visibilityPriority = .high
             group.selectedIndex = mode
             for (i, item) in group.subitems.enumerated() { item.toolTip = labels[i] + "  ⌘\(i+1)" }
             group.subitems.last?.toolTip = "即时渲染  ⌘4　点按段落即可编辑"
-            group.isBordered = !Prefs.elegant
+            group.isBordered = true
             modeControl = group
             updateViewSwitcher()
             return group
         }
         let actions: [(String, String, Selector, Int)] = [
-            ("sidebar.left", "文稿大纲  ⌥⌘O", #selector(toggleOutline), 0),
+            ("sidebar.left", "文稿目录  ⌥⌘O", #selector(toggleOutline), 0),
             ("textformat.size", "标题与段落", #selector(headingMenu), 0),
             ("bold", "粗体  ⌘B", #selector(format), 10),
             ("italic", "斜体  ⌘I", #selector(format), 11),
@@ -125,8 +148,15 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
     // Reserve room for the document name when the formatter is visible.
     // Collapsing only the view picker keeps toolbar order and preferences intact.
     func updateViewSwitcher() {
+        if let viewPicker {
+            if viewPicker.tag != mode {
+                viewPicker.refresh()
+                InkMotion.fadeIn(viewPicker)
+            }
+            return
+        }
         guard let group = modeControl, group.subitems.indices.contains(mode) else { return }
-        let small = Prefs.elegant || (window?.frame.width ?? 1000) < 884
+        let small = (window?.frame.width ?? 1000) < 884
         let style: NSToolbarItemGroup.ControlRepresentation = small ? .collapsed : .expanded
         if group.controlRepresentation != style { group.controlRepresentation = style }
         if small {
@@ -137,6 +167,25 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
             group.image = nil
             group.toolTip = nil
         }
+    }
+    func viewChoicesMenu() -> NSMenu {
+        let menu = NSMenu(title: "切换视图")
+        for (index, title) in LayoutPreferences.modes.enumerated() {
+            let item = menu.command(title, #selector(viewMenu(_:)), String(index + 1), target: self, tag: index)
+            item.image = symbol(modeImages[index], title)
+            item.state = index == mode ? .on : .off
+        }
+        return menu
+    }
+    @objc func showViewChoices() {
+        let menu = viewChoicesMenu()
+        guard let button = viewPicker else {
+            pop(menu)
+            return
+        }
+        let p = button.convert(button.bounds, to: background)
+        let x = min(p.maxX - menu.size.width, background.bounds.maxX - menu.size.width - 6)
+        menu.popUp(positioning: nil, at: NSPoint(x: max(6, x), y: p.minY - 3), in: background)
     }
     @objc func viewChanged(_ sender: NSToolbarItemGroup) { setMode(sender.selectedIndex) }
     @objc func viewMenu(_ sender: NSMenuItem) { setMode(sender.tag) }
@@ -200,14 +249,26 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
             if previous == 0 || previous == 3, Prefs.sync { alignPreviewToEditor() }
         }
         if mode == 1 { syncPreview() }
+        updateLocation()
         initialY = scroll.contentView.bounds.minY
     }
     @objc func toggleOutline() {
+        if priorOutlineQuery != nil {
+            endChapterSearch()
+            return
+        }
+        if let prior = layoutBeforeFocus {
+            toggleFocus()
+            if prior.outline || layoutBeforeFocus != nil { return }
+        }
         let show = sidebar.isHidden
         Prefs.defaults.set(show, forKey: "outlineShown")
         showOutline(show)
     }
-    @objc func toggleSync() { Prefs.set("sync", !Prefs.sync) }
+    @objc func toggleSync() {
+        Prefs.set("sync", !Prefs.sync)
+        showSyncHint()
+    }
     @objc func refresh() {
         writer.live.clearImages()
         if mode == 3 { configureWriter() }
@@ -283,8 +344,8 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
     static func themes(_ menu: NSMenu) {
         for (i, label) in ["跟随系统", "浅色", "深色"].enumerated() { menu.command(label, #selector(chooseTheme), tag: i) }
         menu.divider()
-        for (i, label) in ["青瓷", "纸笺", "石墨"].enumerated() {
-            menu.command(label, #selector(chooseTheme), tag: i + 3)
+        for (key, label) in zip(Typography.themeKeys, Typography.themeNames) {
+            menu.command(label, #selector(chooseTheme), tag: 3).representedObject = key
         }
         menu.divider()
         menu.command("源码使用等宽字体", #selector(chooseTheme), tag: 6)
@@ -299,7 +360,10 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
     @objc func chooseTheme(_ sender: NSMenuItem) {
         switch sender.tag {
         case 0...2: Prefs.set("mode", ["system", "light", "dark"][sender.tag])
-        case 3...5: Prefs.set("theme", ["jade", "paper", "mono"][sender.tag - 3])
+        case 3:
+            if let key = sender.representedObject as? String, Typography.themeKeys.contains(key) {
+                Prefs.set("theme", key)
+            }
         case 6: Prefs.set("mono", !Prefs.mono)
         case 7: Prefs.set("size", min(32, Int(Prefs.size) + 1))
         case 8: Prefs.set("size", max(11, Int(Prefs.size) - 1))
@@ -326,6 +390,10 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
         case #selector(copySourceCode(_:)): return codeTools.selectedCode(whole: item.tag == 1) != nil
         case #selector(createSnapshot), #selector(showVersions): return doc?.fileURL != nil
         case #selector(toggleOutline): item.state = sidebar.isHidden ? .off : .on
+        case #selector(toggleFocus):
+            item.title = layoutBeforeFocus == nil ? "专注书写" : "退出专注书写"
+            return (window?.firstResponder as? NSTextView)?.hasMarkedText() != true && window?.attachedSheet == nil
+        case #selector(showChapters): return !headings.isEmpty && !writer.hasMarkedText()
         case #selector(toggleTools): item.title = window?.toolbar?.isVisible == true ? "隐藏工具栏" : "显示工具栏"
         case #selector(toggleStatus): item.title = statusShown ? "隐藏状态栏" : "显示状态栏"
         case #selector(chooseReadingWidth(_:)):
@@ -338,7 +406,7 @@ extension Workspace: NSToolbarDelegate, NSMenuItemValidation {
         case #selector(chooseTheme):
             switch item.tag {
             case 0...2: item.state = Prefs.mode == ["system", "light", "dark"][item.tag] ? .on : .off
-            case 3...5: item.state = Prefs.theme == ["jade", "paper", "mono"][item.tag - 3] ? .on : .off
+            case 3: item.state = Prefs.theme == (item.representedObject as? String) ? .on : .off
             case 6: item.state = Prefs.mono ? .on : .off
             case 11: return !Prefs.css.isEmpty
             case 12: item.state = Prefs.remote ? .on : .off

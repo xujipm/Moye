@@ -4,6 +4,18 @@
   const send = (kind,value) => window.webkit.messageHandlers.moye.postMessage({kind,value,ticket})
   const codeTools=installCodeTools(paper,send)
   let revision=0, points=[], lines=0, syncing=false, suppress=0, lastPosition=null
+  let pendingItem=null
+  // Only mask the marker at the active, empty list item in split view. The
+  // item still occupies a line, so entering the first character can't move
+  // the next paragraph. In particular, never renumber ordered lists.
+  window.moyePendingItem=line=>{
+    pendingItem?.removeAttribute('data-pending')
+    pendingItem=null
+    if(Number.isInteger(line) && line>=0){
+      pendingItem=paper.querySelector('li[data-line="'+line+'"]:empty')
+      pendingItem?.setAttribute('data-pending','')
+    }
+  }
   let assets=Promise.resolve(), cache=new Map(), previousFolder='', opening=null
   // Loading a local image replaces its URL with data. Compare against the small
   // original template so unrelated typing doesn't remove and decode it again.
@@ -11,6 +23,44 @@
   const limit = () => Math.max(0,root.scrollHeight-innerHeight)
   const viewport={width:innerWidth,height:innerHeight,offset:0,range:0}
   const resized=()=>viewport.width!==innerWidth || viewport.height!==innerHeight
+  // Reading mode can mark all visible sections without changing the scroll
+  // pin used to return to the editor. Reuse the existing source-line map.
+  let watching=false, lastPage=null, headingBoxes=[]
+  // The current section can start well above the screen. Use heading
+  // rectangles, not a scroll percentage, to identify the titles in view.
+  // This is two binary searches over the render pass, no DOM reads on scroll.
+  function firstBeyond(edge,axis){
+    let lo=0, hi=headingBoxes.length
+    while(lo<hi){
+      const mid=(lo+hi)>>1
+      if(headingBoxes[mid][axis]<=edge) lo=mid+1
+      else hi=mid
+    }
+    return lo
+  }
+  let rail=false
+  function reportPage(y,manual=false){
+    if(rail) send('rail',[y,innerHeight,viewport.range+innerHeight,
+      Math.floor(interpolate(y+Math.min(160,innerHeight/3),1)),Number(manual)])
+    if(!watching && !manual && !lastPage) return
+    const start=Math.floor(interpolate(y+4,1))
+    // Source points are anchored 28px above each block. Use the same
+    // bottom edge as the heading rectangles, including partial titles.
+    const end=Math.floor(interpolate(y+innerHeight-4-28,1))
+    const first=firstBeyond(y+4,1), after=firstBeyond(y+innerHeight-4,0)
+    const page=[start,Math.max(start,end),first,Math.max(first,after),Number(y>0 && y>=viewport.range-1)]
+    // The sync anchor and the measured page must arrive together. Reflow
+    // can resize that page without being a new scroll gesture.
+    if(!manual && lastPage && page.every((n,i)=>n===lastPage[i])) return
+    lastPage=page
+    if(manual) send('scroll',readingPin().concat(page))
+    else send('pageRange',page)
+  }
+  window.moyeWatchPage=enabled=>{
+    watching=enabled
+    lastPage=null
+    if(watching) rebuild()
+  }
   function rebuild(){
     if(root.classList.contains('adjusting')) return
     // WebKit can scroll during a resize before the new block positions arrive.
@@ -21,8 +71,11 @@
     const line=reflow?interpolate(oldY+focus,1):0
     const height=root.scrollHeight, offset=scrollY-28
     points=[[0,0]]
+    headingBoxes=[]
     for (const el of paper.querySelectorAll('[data-line]')) {
-      const line=Number(el.dataset.line), y=el.getBoundingClientRect().top+offset
+      const rect=el.getBoundingClientRect()
+      const line=Number(el.dataset.line), y=rect.top+offset
+      if(/^H[1-6]$/.test(el.tagName)) headingBoxes.push([rect.top+scrollY,rect.bottom+scrollY])
       const last=points[points.length-1]
       if(line>last[0] && y>last[1] && y<height-56) points.push([line,y])
     }
@@ -31,6 +84,7 @@
     viewport.height=innerHeight
     viewport.range=Math.max(0,height-innerHeight)
     if(reflow) position(oldY<=1?0:pinned?viewport.range:interpolate(line,0)-Math.min(160,innerHeight/3))
+    else reportPage(scrollY)
   }
   function interpolate(value,axis){
     if(points.length<2) return 0
@@ -49,9 +103,23 @@
     const target=Math.min(limit(),Math.max(0,y))
     lastPosition=viewport.offset=target
     scrollTo(0,target)
+    reportPage(target)
   }
+  window.moyeUseRails=enabled=>{
+    rail=enabled
+    root.toggleAttribute('data-ink-rail',rail)
+    rebuild()
+  }
+  window.moyeSeek=ratio=>{
+    if(!Number.isFinite(ratio)) return
+    resumeInput()
+    scrollTo(0,ratio*limit())
+    reflectScroll()
+  }
+  window.moyeSetSync=enabled=>{syncing=enabled}
   window.moyeScroll=(line,ratio,force=false,restore=false)=>{
     if(!syncing&&!force&&!restore) return
+    if(!watching) lastPage=null
     opening=null
     if(force) position(interpolate(line,0))
     else if (ratio<0.001 || ratio>0.999) position(ratio*limit())
@@ -79,10 +147,14 @@
     if(resized()) {rebuild();return}
     if(limit()<=0) return
     if(lastPosition!==null && Math.abs(scrollY-lastPosition)<1) return
-    if(performance.now()<suppress) return
+    // Only split view needs a grace period to prevent a scroll echo.
+    // In preview a second scroll may arrive immediately after a jump.
+    // The exact target was already filtered out above.
+    if(!watching && performance.now()<suppress) return
+    if(Math.abs(scrollY-viewport.offset)<0.01) return
     lastPosition=opening=null
     viewport.offset=scrollY
-    send('scroll',readingPin())
+    reportPage(scrollY,true)
   }
   window.addEventListener('scroll',reflectScroll,{passive:true})
   // Occluded WebKit windows can coalesce the final scroll indefinitely.
@@ -102,7 +174,8 @@
   })
   new ResizeObserver(rebuild).observe(paper)
   window.addEventListener('resize',rebuild)
-  installReadingWidth(root,paper,send,position,rebuild)
+  const reading=installReadingWidth(root,paper,send,position,rebuild)
+  let previousType=null
   const pictures=installPictures(paper,send,rebuild)
   function showImage(img) {
     const path=img.dataset.path
@@ -129,15 +202,28 @@
     pictures.reset()
     const current=++revision
     ticket=opts.ticket
+    if(watching || opts.trackOutline) lastPage=null
+    watching=opts.trackOutline
     if(opts.opening) opening=opts.opening
     syncing=opts.sync
+    rail=opts.inkRail
+    root.toggleAttribute('data-ink-rail',rail)
+    // A type change can move a paragraph by several screenfuls. Save its
+    // fraction before touching CSS. Ordinary typing keeps the cheaper pixel path.
+    const reflow=previousType && ['theme','size','bodyFont','headingFont','codeFont','leading','css']
+      .some(key=>opts[key]!==previousType[key])
+    const mark=reflow && !opening ? reading.anchor() : null
+    previousType=opts
     if(root.dataset.theme!==opts.theme) root.dataset.theme=opts.theme
     if(root.dataset.dark!==String(opts.dark)) root.dataset.dark=String(opts.dark)
     if(root.style.getPropertyValue('--size')!==opts.size+'px') root.style.setProperty('--size',opts.size+'px')
+    const leading=String(opts.leading || 1.82)
+    if(root.style.getPropertyValue('--leading')!==leading) root.style.setProperty('--leading',leading)
     const family=(name,base)=>name && name!=='system' ? JSON.stringify(name)+','+base:base
     const prose=family(opts.bodyFont,'-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif')
     const mono=family(opts.codeFont,'ui-monospace,"SF Mono",Menlo,monospace')
-    for(const [key,font] of [['--body',prose],['--head',prose],['--mono',mono]]){
+    const heading=opts.headingFont===opts.bodyFont ? prose : family(opts.headingFont,prose)
+    for(const [key,font] of [['--body',prose],['--head',heading],['--mono',mono]]){
       if(root.style.getPropertyValue(key)!==font) root.style.setProperty(key,font)
     }
     const custom=document.getElementById('custom')
@@ -160,6 +246,7 @@
       table.replaceWith(wrap)
       wrap.append(table)
     }
+    window.moyePendingItem(-1)
     const incoming=[...staging.content.childNodes]
     const before=[...paper.childNodes]
     for(let i=0;i<incoming.length;i++){
@@ -178,15 +265,17 @@
       }
       return imageJobs.get(img)
     })
+    if(!opts.previewOnly) window.moyePendingItem(opts.pendingItem)
     paper.classList.toggle('blank',opts.previewOnly && !source.length)
     rebuild()
-    position(y)
+    if(mark && (!mark.el || mark.el.isConnected)) reading.restore(mark)
+    else position(y)
     assets=Promise.all(jobs).then(()=>{
       if(current!==revision) return
       if(jobs.length) rebuild()
       if(opening) window.moyeScroll(opening[0],opening[1],false,true)
     })
-    return result.headings
+    return {headings:result.headings,items:result.items}
   }
   paper.addEventListener('change',e=>{
     if(e.target.matches('input[data-task]')) send('task',Number(e.target.dataset.task))
@@ -267,7 +356,7 @@
     doc.documentElement.dataset.theme=root.dataset.theme
     doc.documentElement.dataset.dark='false'
     doc.documentElement.style.setProperty('--size',root.style.getPropertyValue('--size'))
-    for(const key of ['--body','--head','--mono']) doc.documentElement.style.setProperty(key,root.style.getPropertyValue(key))
+    for(const key of ['--body','--head','--mono','--leading']) doc.documentElement.style.setProperty(key,root.style.getPropertyValue(key))
     doc.head.insertAdjacentHTML('afterbegin','<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer">')
     for(const style of document.querySelectorAll('style:not(#reader-layout)')){
       const safe=style.cloneNode(true)
@@ -278,6 +367,7 @@
     codeTools.cleanExport(body)
     pictures.cleanExport(body)
     body.classList.remove('blank')
+    body.querySelector('li[data-pending]')?.removeAttribute('data-pending')
     for (const el of body.querySelectorAll('input')) el.disabled=true
     for (const el of body.querySelectorAll('[data-path],[data-line],[data-task],[data-picture]')) {
       for(const k of ['path','line','task','picture']) delete el.dataset[k]

@@ -3,6 +3,13 @@ import WebKit
 
 extension Integration {
     static func verifyIteration(_ dir: URL) async throws {
+        try await verifyDirectory(dir)
+        try await verifyTitleHierarchy(dir)
+        if ProcessInfo.processInfo.environment["MOYE_DIRECTORY_TEST"] != nil { return }
+        try await verifyInk(dir)
+        try await verifyWriting(dir)
+        try await verifyScenes(dir)
+        if ProcessInfo.processInfo.environment["MOYE_INK_TEST"] != nil { return }
         try await verifyPalettes(dir)
         if ProcessInfo.processInfo.environment["MOYE_COLOR_TEST"] != nil { return }
         try await verifyAppearance(dir)

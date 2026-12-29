@@ -5,7 +5,12 @@ function installReadingWidth(root,paper,send,position,rebuild) {
   style.id='reader-layout'
   style.textContent=`
   :root {overflow-anchor:none}
+  :root[data-ink-rail] {scrollbar-width:none}
+  :root[data-ink-rail]::-webkit-scrollbar {width:0;display:none}
+  li[data-pending]:empty::marker {color:transparent}
+  :root article :is(a[href],input[type=checkbox],.code-sample button) {cursor:var(--moye-action,pointer)}
   img[data-picture] {cursor:zoom-in}
+  article :is(th,td){cursor:text}
   article :is(th,td):hover {outline:1px solid color-mix(in srgb,var(--accent) 40%,transparent);outline-offset:-1px}
   .picture-grip {
     position:fixed;z-index:2147483647;transform:translate(-100%,-100%);
@@ -16,7 +21,7 @@ function installReadingWidth(root,paper,send,position,rebuild) {
   }
   .picture-grip:empty::after {display:block;content:"";margin:0 auto;transform:rotate(-45deg);
     width:12px;height:3px;border-top:1.5px solid white;border-bottom:1.5px solid white}
-  .picture-grip:not(:empty) {min-width:68px;background:rgba(0,0,0,.72)}
+  .picture-grip:not(:empty) {min-width:68px;background:var(--title);color:var(--paper)}
   :root[data-measure] body>article {
     box-sizing:border-box!important;
     width:100%!important;
@@ -33,22 +38,24 @@ function installReadingWidth(root,paper,send,position,rebuild) {
   .reading-edge::after {
     position:absolute;content:"";background:var(--ink);opacity:0;
     width:2px;height:24px;top:clamp(6px,calc(var(--grip-y) - 12px),100% - 30px);
-    pointer-events:none;border-radius:2px
+    pointer-events:none;border-radius:2px;
+    mask-image:linear-gradient(transparent,#000 35%,#000 56%,transparent)
   }
   .reading-edge.left::after {right:9px}
   .reading-edge.right::after {left:9px}
   html:not(.adjusting) .reading-edge:hover::after {opacity:.28}
-  html.adjusting .reading-edge.active::after {opacity:.46}
+  html.adjusting .reading-edge.active::after {background:var(--accent);opacity:.46}
   html:not(.adjusting) .reading-edge:focus-visible::after {opacity:.85;background:var(--accent)}
   html.adjusting,html.adjusting * {cursor:ew-resize!important; user-select:none!important;-webkit-user-select:none!important}
   .measure-readout {
     position:fixed;top:8px;pointer-events:none;z-index:2147483647;
-    padding:1px 5px;border-radius:4px;white-space:nowrap;
+    padding:2px 6px;border-radius:5px;border:1px solid var(--line);white-space:nowrap;
     font:500 11px/1.5 -apple-system,sans-serif;font-variant-numeric:tabular-nums;
     color:var(--muted);background:var(--paper)
   }
   @media (prefers-contrast:more) {
-    .reading-edge::after {width:3px}
+    :root article :is(a[href],input[type=checkbox],.code-sample button) {cursor:pointer}
+    .reading-edge::after {width:3px;mask-image:none}
     html:not(.adjusting) .reading-edge:is(:hover,:focus-visible)::after,
     html.adjusting .reading-edge.active::after {opacity:1}
     .measure-readout {color:var(--ink)}
@@ -75,7 +82,8 @@ function installReadingWidth(root,paper,send,position,rebuild) {
     for (const grip of grips) {
       const isLeft=grip.dataset.side==='left'
       const space=isLeft?left:viewport-right
-      const hot=Math.max(0,Math.min(82,space-9))
+      const reserve=!isLeft && root.hasAttribute('data-ink-rail') ? 18 : 9
+      const hot=Math.max(0,Math.min(82,space-reserve))
       grip.style.width=hot+'px'
       grip.style.left=(isLeft?left-hot-2:right+2)+'px'
       grip.setAttribute('aria-valuemin',String(min()))
@@ -118,6 +126,9 @@ function installReadingWidth(root,paper,send,position,rebuild) {
   function change(value,mark) {
     if(value===size) return
     set(value)
+    restore(mark)
+  }
+  function restore(mark) {
     if(mark.bottom) position(root.scrollHeight)
     else if(mark.el?.isConnected) {
       const box=mark.el.getBoundingClientRect()
@@ -232,4 +243,5 @@ function installReadingWidth(root,paper,send,position,rebuild) {
     commit(width+delta>=max()?-1:Math.max(min(),width+delta))
   }
   align()
+  return {anchor,restore}
 }

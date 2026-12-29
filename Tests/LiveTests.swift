@@ -27,8 +27,9 @@ extension Integration {
         await pause()
         manager.ensureLayout(for: editor.textContainer!)
         check(
-            w.mode == 3 && LayoutPreferences.mode == 3 && w.modeControl?.selectedIndex == 3
-                && w.modeControl?.subitems.count == 4, "instant mode is selectable and remembered")
+            w.mode == 3 && LayoutPreferences.mode == 3 && (w.viewPicker?.tag ?? w.modeControl?.selectedIndex) == 3
+                && (w.modeControl?.subitems.count ?? w.viewChoicesMenu().items.count) == 4,
+            "instant mode is selectable and remembered")
         check(
             w.scroll.isHidden == false && w.preview.web.isHidden && w.divider.isHidden
                 && w.window?.firstResponder === editor, "instant mode is one editable surface")
@@ -174,10 +175,15 @@ extension Integration {
             check(false, "styled table row is present")
         }
         let marked = NSRange(location: NSNotFound, length: 0)
+        if InkMotion.enabled, let box = editor.insertionSite() {
+            editor.motion.arrive(in: editor, at: box, time: CACurrentMediaTime())
+        }
         editor.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: marked)
         await pause(55)
         check(
             editor.hasMarkedText() && editor.string.hasSuffix("zhong"), "Chinese input composition remains marked")
+        check(editor.motion.isHidden && editor.motion.animating == (false, false) && editor.insertionSite() == nil,
+            "Chinese composition dismisses motion without replacing marked text")
         check(doc.file.text == raw, "uncommitted input stays out of saved Markdown")
         editor.insertText("中文🌊", replacementRange: marked)
         await pause(90)
@@ -327,7 +333,7 @@ extension Integration {
         check(
             w.headings.last?.title == "最后一次修改" && doc.file.text == sample + suffix,
             "final long-document edit is rendered")
-        try await w.export(to: directory.appendingPathComponent("即时渲染.html"), pdf: false)
+        try await w.export(to: directory.appendingPathComponent("即时渲染.html"), format: .html)
         let exported = try String(contentsOf: directory.appendingPathComponent("即时渲染.html"), encoding: .utf8)
         check(
             exported.contains("最后一次修改") && !exported.contains("Moye.hiddenDelimiter"),

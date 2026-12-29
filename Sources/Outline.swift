@@ -35,6 +35,21 @@ struct SectionIndex {
         branches = headings.indices.filter { hasChildren($0) }
         folded.formIntersection(branches.map { identifiers[$0] })
     }
+    /// Count actual ancestors. A document starting at ## and one jumping
+    /// from ## to ##### should not reserve space for missing levels.
+    func depth(at i: Int) -> Int {
+        guard parents.indices.contains(i) else { return 0 }
+        var parent = parents[i]
+        var count = 0
+        while let index = parent {
+            count += 1
+            parent = parents[index]
+        }
+        return count
+    }
+    // Reuse the same disambiguation as folding for repeated headings.
+    func occurrence(at i: Int) -> Int { identifiers.indices.contains(i) ? identifiers[i].ordinal : 0 }
+
     func hasChildren(_ i: Int) -> Bool { ends.indices.contains(i) && ends[i] > i + 1 }
     func isFolded(_ i: Int) -> Bool { identifiers.indices.contains(i) && folded.contains(identifiers[i]) }
     mutating func toggle(_ i: Int) {
@@ -87,87 +102,119 @@ struct SectionIndex {
     }
 }
 
-@MainActor private final class OutlineCell: NSTableCellView {
-    let arrow = NSButton()
-    let caption = NSTextField(labelWithString: "")
-    var inset: CGFloat = 0
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        arrow.isBordered = false
-        arrow.refusesFirstResponder = true
-        arrow.imagePosition = .imageOnly
-        arrow.contentTintColor = .secondaryLabelColor
-        addSubview(arrow)
-        caption.lineBreakMode = .byTruncatingTail
-        addSubview(caption)
-        textField = caption
-    }
-    required init?(coder: NSCoder) { fatalError() }
-    override func layout() {
-        super.layout()
-        arrow.frame = NSRect(x: inset, y: floor((bounds.height - 22) / 2), width: 19, height: 22)
-        caption.frame = NSRect(
-            x: inset + 20, y: floor((bounds.height - 19) / 2), width: max(0, bounds.width - inset - 27), height: 19)
-    }
-}
-
 extension Workspace {
     private static let sectionType = NSPasteboard.PasteboardType("me.xuji.moye.section")
     var headingQuery: String { outlineSearch.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
     func setupOutlineControls(in content: NSView) {
-        foldAll.frame = NSRect(x: 161, y: 516, width: 30, height: 27)
+        outlineTitle.frame = NSRect(x: 18, y: 516, width: 106, height: 32)
+        outlineTitle.autoresizingMask = [.width, .minYMargin]
+        outlineTitle.setAccessibilityElement(true)
+        outlineTitle.setAccessibilityRole(.staticText)
+        outlineTitle.setAccessibilityLabel("文稿目录")
+        content.addSubview(outlineTitle)
+        for control in [outlineFind, foldAll] {
+            control.isBordered = false
+            control.imagePosition = .imageOnly
+            control.refusesFirstResponder = true
+            control.target = self
+            content.addSubview(control)
+        }
+        foldAll.frame = NSRect(x: 163, y: 518, width: 28, height: 28)
         foldAll.autoresizingMask = [.minXMargin, .minYMargin]
-        foldAll.isBordered = false
-        foldAll.imagePosition = .imageOnly
-        foldAll.contentTintColor = .secondaryLabelColor
-        foldAll.target = self
         foldAll.action = #selector(toggleSections)
         foldAll.isHidden = true
-        content.addSubview(foldAll)
-        outlineSearch.frame = NSRect(x: 12, y: 483, width: 181, height: 28)
+        outlineFind.action = #selector(toggleOutlineSearch)
+        outlineSearch.frame = NSRect(x: 43, y: 517, width: 145, height: 30)
         outlineSearch.autoresizingMask = [.width, .minYMargin]
+        outlineSearch.isHidden = true
+        outlineSearch.onReveal = { [weak self] in self?.presentOutlineSearch(true) }
         outlineSearch.onChange = { [weak self] in self?.searchHeadings() }
+        outlineSearch.onNavigate = { [weak self] delta in self?.moveOutlineResult(delta) }
         outlineSearch.onSubmit = { [weak self] _ in
-            guard let self, let i = self.visibleHeadings.first else { return }
-            self.jump(self.headings[i].line)
+            guard let self else { return }
+            let row = max(0, self.toc.selectedRow)
+            guard self.visibleHeadings.indices.contains(row) else { return }
+            self.jump(self.headings[self.visibleHeadings[row]].line)
         }
         outlineSearch.onCancel = { [weak self] in
             guard let self else { return }
             if !self.outlineSearch.stringValue.isEmpty {
                 self.outlineSearch.clearValue()
             } else {
-                self.window?.makeFirstResponder(self.editing ? self.writer : self.preview.web)
+                self.closeOutlineSearch()
             }
         }
         content.addSubview(outlineSearch)
+        presentOutlineSearch(false)
         toc.registerForDraggedTypes([Self.sectionType])
         toc.setDraggingSourceOperationMask(.move, forLocal: true)
         toc.setDraggingSourceOperationMask([], forLocal: false)
-        toc.setAccessibilityLabel("文稿大纲")
+        toc.setAccessibilityLabel("文稿目录")
+    }
+    func presentOutlineSearch(_ show: Bool) {
+        let opening = show && outlineSearch.isHidden
+        outlineSearch.isHidden = !show
+        foldAll.isHidden = show || outline.branches.isEmpty
+        let label = show ? "返回目录" : "查找标题"
+        outlineFind.mark = show ? .back : .search
+        outlineFind.setAccessibilityLabel(label)
+        outlineFind.toolTip = label
+        arrangeDirectory()
+        if opening { InkMotion.fadeIn(outlineSearch) }
+    }
+    @objc func toggleOutlineSearch() {
+        if outlineSearch.isHidden { outlineSearch.focus() } else { closeOutlineSearch() }
+    }
+    func closeOutlineSearch() {
+        if priorOutlineQuery != nil {
+            endChapterSearch()
+            return
+        }
+        window?.makeFirstResponder(editing ? writer : preview.web)
+        outlineSearch.stringValue = ""
+        presentOutlineSearch(false)
+        reloadOutline()
+    }
+    func moveOutlineResult(_ delta: Int) {
+        let count = visibleHeadings.count
+        guard count > 0 else { return }
+        let current = toc.selectedRow < 0 ? (delta > 0 ? -1 : 0) : toc.selectedRow
+        let next = (current + delta + count) % count
+        toc.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+        toc.scrollRowToVisible(next)
     }
     func updateHeadings(_ items: [Heading]) {
+        if !needsPreview { writer.styleSourceHeadings(items, lines: lines) }
         guard headings != items else { return }
+        chapterStrip.headingsChanged()
         headings = items
         outline.rebuild(items)
+        chapterStrip.arrange()
         reloadOutline()
     }
     func reloadOutline() {
         let query = headingQuery
         visibleHeadings = outline.rows(headings, search: query)
         let label = outline.hasFolds ? "全部展开" : "全部折叠"
-        foldAll.image = symbol(
-            outline.hasFolds ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left", label)
+        foldAll.mark = outline.hasFolds ? .openAll : .closeAll
         foldAll.toolTip = label
         foldAll.setAccessibilityLabel(label)
-        foldAll.isHidden = outline.branches.isEmpty || !query.isEmpty
-        emptyOutline.stringValue = query.isEmpty ? "写下标题，大纲便会出现" : "未找到相关标题"
+        presentOutlineSearch(!outlineSearch.isHidden || !query.isEmpty)
+        toc.rowHeight = query.isEmpty ? palette.theme.outlineRow : 48
+        emptyOutline.stringValue = query.isEmpty ? "写下标题，便有了目录" : "未找到相关标题"
         emptyOutline.isHidden = !visibleHeadings.isEmpty
+        readingRows = rowsOnPage()
         toc.reloadData()
+        measureOutlineRail()
         updateLocation()
+        arrangeStatus()
     }
     @objc func searchHeadings() {
         reloadOutline()
-        if !visibleHeadings.isEmpty { toc.scrollRowToVisible(0) }
+        if !visibleHeadings.isEmpty && !headingQuery.isEmpty {
+            toc.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            toc.scrollRowToVisible(0)
+        }
     }
     @objc func toggleSections() {
         outline.toggleAll()
@@ -177,20 +224,57 @@ extension Workspace {
         outline.toggle(sender.tag)
         reloadOutline()
     }
-    func selectHeading(at line: Int) {
+    func headingRow(at line: Int) -> Int {
         var lo = 0
         var hi = visibleHeadings.count
         while lo < hi {
             let mid = (lo + hi) / 2
             if headings[visibleHeadings[mid]].line <= line { lo = mid + 1 } else { hi = mid }
         }
-        let row = lo - 1
-        if row == toc.selectedRow { return }
-        if row >= 0 {
-            toc.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        } else {
+        return lo - 1
+    }
+    private func rowsOnPage() -> Range<Int> {
+        guard headingQuery.isEmpty, let readingLines, !visibleHeadings.isEmpty else { return 0..<0 }
+        let start = max(0, headingRow(at: readingLines.lowerBound))
+        return start..<(headingRow(at: readingLines.upperBound) + 1)
+    }
+    func setReadingLines(_ span: ClosedRange<Int>?) {
+        guard span != readingLines else { return }
+        readingLines = span
+        let rows = rowsOnPage()
+        if rows == readingRows { return }
+        readingRows = rows
+        refreshVisibleHeadings()
+    }
+    func selectHeading(at line: Int) {
+        guard !outlineSearch.hasFocus, headingQuery.isEmpty else { return }
+        let row = headingRow(at: line)
+        guard row != toc.selectedRow else { return }
+        if row < 0 {
             toc.deselectAll(nil)
+            return
         }
+        toc.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        revealSelectedHeading()
+    }
+
+    func revealSelectedHeading() {
+        let row = toc.selectedRow
+        guard !sidebar.isHidden, !outlineSearch.hasFocus, headingQuery.isEmpty,
+            visibleHeadings.indices.contains(row)
+        else { return }
+        // Keep the whole highlighted passage together if it fits. In a
+        // very short window the current row still takes priority.
+        var box = toc.rect(ofRow: row)
+        let height = toc.visibleRect.height
+        if readingRows.contains(row) {
+            let start = toc.rect(ofRow: readingRows.lowerBound)
+            let page = start.union(toc.rect(ofRow: readingRows.upperBound - 1))
+            if page.height <= height { box = page }
+        }
+        let room = min(toc.rowHeight * 2, max(0, (height - box.height) / 2))
+        let context = box.insetBy(dx: 0, dy: -room).intersection(toc.bounds)
+        if !toc.visibleRect.contains(context) { toc.scrollToVisible(context) }
     }
     func numberOfRows(in tableView: NSTableView) -> Int { visibleHeadings.count }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { HeadingRow() }
@@ -201,20 +285,25 @@ extension Workspace {
         let id = NSUserInterfaceItemIdentifier("OutlineCell")
         let cell = toc.makeView(withIdentifier: id, owner: self) as? OutlineCell ?? OutlineCell()
         cell.identifier = id
-        cell.caption.stringValue = h.title
-        cell.caption.font = writer.typography.prose(
-            h.level == 1 ? 13.5 : 13, weight: h.level == 1 ? .semibold : .regular)
-        cell.caption.textColor =
-            toc.selectedRow == row ? palette.accent : (h.level < 3 ? palette.text : palette.detail)
-        cell.arrow.contentTintColor = palette.detail
-        cell.toolTip = h.title + " · 第 \(h.line+1) 行" + (headingQuery.isEmpty && !h.embedded ? " · 拖动可调整章节顺序" : "")
-        cell.inset = headingQuery.isEmpty ? 12 + CGFloat(h.level - 1) * 11 : 1
+        let query = headingQuery
+        let parent = outline.parents[index].map { headings[$0].title }
+        let context = (parent.map { $0 + "  ·  " } ?? "") + "第 \(h.line + 1) 行"
+        func level(_ row: Int) -> Int? {
+            guard visibleHeadings.indices.contains(row) else { return nil }
+            return query.isEmpty ? outline.depth(at: visibleHeadings[row]) : 0
+        }
         let closed = outline.isFolded(index)
+        cell.readingRows = readingRows
+        cell.configure(
+            title: h.title, row: row, depth: level(row) ?? 0, before: level(row - 1), after: level(row + 1),
+            folded: closed,
+            subtitle: query.isEmpty ? nil : context, selected: toc.selectedRow == row,
+            palette: palette, type: writer.typography, query: query)
+        cell.toolTip = h.title + " · " + context + (query.isEmpty && !h.embedded ? " · 拖动可调整章节顺序" : "")
         let label = (closed ? "展开" : "折叠") + h.title
-        cell.arrow.isHidden = !headingQuery.isEmpty || !outline.hasChildren(index)
+        cell.arrow.isHidden = !query.isEmpty || !outline.hasChildren(index)
         if !cell.arrow.isHidden {
-            cell.arrow.image = symbol(closed ? "chevron.right" : "chevron.down", label)
-                .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+            cell.arrow.mark = closed ? .open : .close
             cell.arrow.toolTip = label
             cell.arrow.setAccessibilityLabel(label)
             cell.arrow.tag = index
@@ -231,15 +320,17 @@ extension Workspace {
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard let table = notification.object as? NSTableView, table === toc else { return }
+        refreshVisibleHeadings()
+    }
+    func refreshVisibleHeadings() {
         let range = toc.rows(in: toc.visibleRect)
         guard range.location != NSNotFound else { return }
         for row in range.location..<NSMaxRange(range) {
             guard visibleHeadings.indices.contains(row), headings.indices.contains(visibleHeadings[row]),
                 let cell = toc.view(atColumn: 0, row: row, makeIfNecessary: false) as? OutlineCell
             else { continue }
-            let level = headings[visibleHeadings[row]].level
-            cell.caption.textColor =
-                row == toc.selectedRow ? palette.accent : (level < 3 ? palette.text : palette.detail)
+            cell.readingRows = readingRows
+            cell.setCurrent(row == toc.selectedRow)
         }
     }
     private var maySort: Bool {

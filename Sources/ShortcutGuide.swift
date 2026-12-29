@@ -2,7 +2,7 @@ import AppKit
 
 /// Keep the reference beside the document so the reader can try a command.
 @MainActor final class ShortcutGuide: NSWindowController {
-    private let surface = NSView(frame: NSRect(x: 0, y: 0, width: 574, height: 500))
+    private let surface = NSView(frame: NSRect(x: 0, y: 0, width: 574, height: 558))
     private var headings = [NSTextField]()
     private var labels = [NSTextField]()
     private var keys = [NSTextField]()
@@ -18,7 +18,11 @@ import AppKit
         panel.isRestorable = false
         panel.isReleasedWhenClosed = false
         panel.tabbingMode = .disallowed
-        panel.center()
+        #if INTEGRATION
+            Integration.keepOffscreen(panel)
+        #else
+            panel.center()
+        #endif
         func column(_ title: String, _ x: CGFloat, _ top: CGFloat, _ entries: [(String, String)]) {
             let heading = NSTextField(labelWithString: title)
             heading.frame = NSRect(x: x, y: top, width: 200, height: 22)
@@ -40,16 +44,18 @@ import AppKit
             }
         }
         column(
-            "文稿", 26, 458,
+            "文稿", 26, 516,
             [
                 ("新建与打开", "⌘N   ⌘O"), ("保存与另存为", "⌘S   ⇧⌘S"), ("查找与替换", "⌘F   ⌥⌘F"), ("下一处与上一处", "⌘G   ⇧⌘G"),
-                ("导出 PDF 与 HTML", "⇧⌘P   ⇧⌘H"), ("设置", "⌘,"),
+                ("导出 PDF 与 HTML", "⇧⌘P   ⇧⌘H"), ("导出 PNG 长图", "⇧⌘E"), ("设置", "⌘,"),
+                ("新建标签页", "⌘T"), ("切换标签页", "⇧⌘[   ⇧⌘]"),
             ])
         column(
-            "视图", 310, 458,
+            "视图", 310, 516,
             [
-                ("源码与双栏", "⌘1   ⌘2"), ("预览与即时渲染", "⌘3   ⌘4"), ("文稿大纲", "⌥⌘O"), ("工具栏与状态栏", "⌥⌘T   ⌥⌘/"),
-                ("同步滚动", "⌥⌘S"), ("收窄与加宽正文", "⌥⌘[   ⌥⌘]"),
+                ("源码与双栏", "⌘1   ⌘2"), ("预览与即时渲染", "⌘3   ⌘4"), ("文稿目录", "⌥⌘O"), ("工具栏与状态栏", "⌥⌘T   ⌥⌘/"),
+                ("前往章节", "⌥⌘J"), ("同步滚动", "⌥⌘S"), ("收窄与加宽正文", "⌥⌘[   ⌥⌘]"),
+                ("专注书写", "⌥⌘I"),
             ])
         column(
             "排版", 26, 248,
@@ -78,9 +84,10 @@ import AppKit
         let palette = Palette(
             dark: window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua, style: Prefs.theme)
         window.backgroundColor = palette.preview
+        let type = Typography()
         for label in headings {
             label.textColor = palette.accent
-            label.font = Typography().prose(15, weight: .semibold)
+            label.font = type.headline(palette.theme.literary ? 17 : 15)
         }
         for label in labels { label.textColor = palette.text }
         for label in keys { label.textColor = palette.detail }

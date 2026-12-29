@@ -32,7 +32,11 @@ struct LayoutPreferences {
 }
 
 final class WritingWindow: NSWindow {
+    override func newWindowForTab(_ sender: Any?) {
+        (windowController as? Workspace)?.newTab(sender)
+    }
     override func sendEvent(_ event: NSEvent) {
+        if let owner = windowController as? Workspace, owner.chapterStrip.handle(event) { return }
         if let owner = windowController as? Workspace, owner.versions != nil {
             if event.type == .keyDown && event.keyCode == 53 && attachedSheet == nil {
                 owner.versions?.dismiss()
@@ -61,12 +65,18 @@ final class WritingWindow: NSWindow {
             return
         }
         if event.type == .keyDown, event.keyCode == 53, let owner = windowController as? Workspace,
-            owner.search.visible, !owner.quickInsert.visible, !owner.tableEditor.active,
+            !owner.quickInsert.visible, !owner.tableEditor.active,
             (firstResponder as? NSTextView)?.hasMarkedText() != true,
             !owner.outlineSearch.hasFocus, attachedSheet == nil
         {
-            owner.search.dismiss()
-            return
+            if owner.search.visible {
+                owner.search.dismiss()
+                return
+            }
+            if owner.layoutBeforeFocus != nil {
+                owner.toggleFocus()
+                return
+            }
         }
         super.sendEvent(event)
     }
@@ -86,7 +96,8 @@ final class Divider: NSView {
     var valueAt: (CGFloat) -> CGFloat = { $0 }
     var update: (_ value: CGFloat, _ save: Bool) -> Void = { _, _ in }
     var resetValue: CGFloat = 0.5
-    var idleLine = true
+    enum Position { case columns, outline, measure }
+    var position: Position = .columns
     private struct Drag {
         let startX: CGFloat
         let centerX: CGFloat
@@ -94,7 +105,12 @@ final class Divider: NSView {
         var moved = false
     }
     private var drag: Drag?
-    private var handleY: CGFloat? { didSet { if handleY != oldValue { needsDisplay = true } } }
+    private var handleY: CGFloat? {
+        didSet {
+            guard handleY != oldValue else { return }
+            needsDisplay = true
+        }
+    }
     private var area: NSTrackingArea?
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -112,21 +128,32 @@ final class Divider: NSView {
     override func mouseMoved(with event: NSEvent) {
         handleY = round(convert(event.locationInWindow, from: nil).y)
     }
-    override func mouseExited(with event: NSEvent) { if drag == nil { handleY = nil } }
+    func clearHover() { if drag == nil { handleY = nil } }
+    override func mouseExited(with event: NSEvent) { clearHover() }
+    override func viewDidHide() {
+        super.viewDidHide()
+        clearHover()
+    }
     override func draw(_ dirtyRect: NSRect) {
-        if idleLine {
-            ((window?.windowController as? Workspace)?.palette.line ?? .separatorColor).setFill()
-            NSRect(x: bounds.midX - 0.5, y: 0, width: 1, height: bounds.height).fill()
-        }
-        guard let handleY else { return }
+        guard let owner = window?.windowController as? Workspace else { return }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSBezierPath(rect: bounds).addClip()
+        let palette = owner.palette
+        let seam = PaperSeam(palette: palette, box: bounds)
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        let width: CGFloat = contrast ? 3 : 2
-        let y = max(6, min(bounds.height - 30, handleY - 12))
-        NSColor.labelColor.withAlphaComponent(contrast ? 0.9 : (drag?.moved == true ? 0.44 : 0.27)).setFill()
-        NSBezierPath(
-            roundedRect: NSRect(x: bounds.midX - width / 2, y: y, width: width, height: 24),
-            xRadius: 1, yRadius: 1
-        ).fill()
+        let dragging = drag?.moved == true
+        if contrast || position == .measure {
+            if position != .measure {
+                palette.detail.setFill()
+                NSRect(x: bounds.midX - 0.5, y: 0, width: 1, height: bounds.height).fill()
+            }
+            if let handleY {
+                seam.reveal(at: handleY, radius: position == .measure ? 12 : 22, dragging: dragging, contrast: contrast)
+            }
+            return
+        }
+        seam.paint(isOutline: position == .outline, pointer: handleY, dragging: dragging)
     }
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 {
@@ -142,7 +169,7 @@ final class Divider: NSView {
         let dx = event.locationInWindow.x - current.startX
         guard current.moved || abs(dx) >= 3 else { return }
         drag?.moved = true
-        NSCursor.resizeLeftRight.set()
+        if NSApp.isActive { NSCursor.resizeLeftRight.set() }
         mouseMoved(with: event)
         let value = abs(dx) < 1 ? current.original : valueAt(current.centerX + dx)
         if value != read() { update(value, false) }
@@ -173,12 +200,18 @@ final class Divider: NSView {
 }
 
 extension Workspace {
-    var outlinePanelWidth: CGFloat { min(outlineWidth, max(150, background.bounds.width - 458)) }
-    var leftInset: CGFloat { sidebar.isHidden ? 0 : outlinePanelWidth + 18 }
-    private var instantMax: CGFloat { max(144, background.bounds.width - leftInset - 52) }
+    var outlinePanelWidth: CGFloat { min(outlineWidth, max(150, background.bounds.width - 440)) }
+    var leftInset: CGFloat { sidebar.isHidden ? 0 : outlinePanelWidth }
+    // A persistent system scrollbar consumes part of the text viewport. Use
+    // the same viewport for the text column, hit areas, keyboard and drag math.
+    var writingWidth: CGFloat {
+        let gutter = max(0, scroll.bounds.width - scroll.contentSize.width)
+        return max(0, background.bounds.width - leftInset - gutter)
+    }
+    private var instantMax: CGFloat { max(144, writingWidth - 52) }
     var instantInset: CGFloat {
         let desired = instantWidth == -1 ? instantMax : instantWidth == 0 ? 760 : CGFloat(instantWidth)
-        return max(26, round((background.bounds.width - leftInset - desired) / 2))
+        return max(26, (writingWidth - desired) / 2)
     }
     private func boundedWidth(_ desired: CGFloat) -> Int {
         desired >= instantMax ? -1 : Int(round(max(min(300, instantMax - 60), desired)))
@@ -191,7 +224,7 @@ extension Workspace {
         layout()
     }
     func cancelResize() -> Bool {
-        writer.pictureHandle.cancel() || divider.cancelDrag() || outlineDivider.cancelDrag()
+        editorRail.cancelDrag() || previewRail.cancelDrag() || outlineRail.cancelDrag() || writer.pictureHandle.cancel() || divider.cancelDrag() || outlineDivider.cancelDrag()
             || instantLeft.cancelDrag()
             || instantRight.cancelDrag() || preview.cancelMeasure()
     }
@@ -204,18 +237,19 @@ extension Workspace {
             return min(width - 220, max(220, x - self.leftInset)) / width
         }
         divider.update = { [weak self] value, save in self?.setSplit(value, save: save) }
-        outlineDivider.idleLine = false
+        outlineDivider.position = .outline
+        outlineDivider.scrollTarget = outlineScroll
         outlineDivider.resetValue = 205
-        outlineDivider.setAccessibilityLabel("文稿大纲宽度")
+        outlineDivider.setAccessibilityLabel("文稿目录宽度")
         outlineDivider.read = { [weak self] in self?.outlineWidth ?? 205 }
         outlineDivider.valueAt = { [weak self] x in
             guard let self else { return 205 }
-            return min(self.background.bounds.width - 458, x - 14)
+            return min(self.background.bounds.width - 440, x)
         }
         outlineDivider.update = { [weak self] value, save in self?.setOutlineWidth(value, save: save) }
         for guide in [instantLeft, instantRight] {
             background.addSubview(guide)
-            guide.idleLine = false
+            guide.position = .measure
             guide.scrollTarget = scroll
             guide.resetValue = 0
             let direction: CGFloat = guide === instantLeft ? -1 : 1
@@ -223,7 +257,7 @@ extension Workspace {
             guide.read = { [weak self] in CGFloat(self?.instantWidth ?? 0) }
             guide.valueAt = { [weak self] x in
                 guard let self else { return 0 }
-                let middle = (self.background.bounds.width + self.leftInset) / 2
+                let middle = self.leftInset + self.writingWidth / 2
                 return CGFloat(self.boundedWidth(2 * ((x - middle) * direction - 11)))
             }
             guide.update = { [weak self] value, save in self?.setInstantWidth(Int(value), save: save) }
@@ -243,26 +277,73 @@ extension Workspace {
         layout()
     }
     func showOutline(_ show: Bool) {
+        chapterStrip.endHover()
+        if !show && outlineSearch.hasFocus { window?.makeFirstResponder(editing ? writer : preview.web) }
+        let opening = show && sidebar.isHidden
         sidebar.isHidden = !show
+        if !show, let previous = priorOutlineQuery {
+            priorOutlineQuery = nil
+            outlineSearch.stringValue = previous
+            presentOutlineSearch(!headingQuery.isEmpty)
+            reloadOutline()
+        } else if !show && headingQuery.isEmpty {
+            presentOutlineSearch(false)
+        }
         if show && sidebar.superview == nil {
-            background.addSubview(sidebar)
-            background.addSubview(outlineDivider)
+            background.addSubview(sidebar, positioned: .below, relativeTo: pageHead)
+            background.addSubview(outlineDivider, positioned: .above, relativeTo: sidebar)
         } else if !show {
             sidebar.removeFromSuperview()
+            outlineDivider.clearHover()
             outlineDivider.removeFromSuperview()
         }
-        outlineButton?.toolTip = show ? "隐藏文稿大纲  ⌥⌘O" : "显示文稿大纲  ⌥⌘O"
+        outlineButton?.toolTip = show ? "隐藏文稿目录  ⌥⌘O" : "显示文稿目录  ⌥⌘O"
+        directoryBar?.toggle.refresh()
         layout()
+        if MusicPulse.enabled { MusicPulse.shared.refresh() }
+        if opening { InkMotion.fadeIn(sidebar) }
         updateLocation()
+    }
+    // A temporary window-local layout. It must not become the default for
+    // the next document, or change the user's view mode and reading width.
+    @objc func toggleFocus() {
+        guard let window, versions == nil, window.attachedSheet == nil,
+            (window.firstResponder as? NSTextView)?.hasMarkedText() != true
+        else { return }
+        endChapterSearch()
+        let saved = layoutBeforeFocus
+        if saved == nil {
+            quickInsert.dismiss()
+            tableEditor.finish()
+            search.dismiss(focus: false)
+            info.popover.close()
+            layoutBeforeFocus = (!sidebar.isHidden, window.toolbar?.isVisible == true, statusShown)
+        } else {
+            layoutBeforeFocus = nil
+        }
+        window.toolbar?.isVisible = saved?.tools ?? false
+        window.titleVisibility = saved?.tools == false ? .visible : .hidden
+        statusShown = saved?.status ?? false
+        applyPageColor()
+        showOutline(saved?.outline ?? false)
+        window.makeFirstResponder(editing ? writer : preview.web)
     }
     @objc func toggleTools() {
         guard let toolbar = window?.toolbar else { return }
+        if let prior = layoutBeforeFocus {
+            toggleFocus()
+            if prior.tools || layoutBeforeFocus != nil { return }
+        }
         toolbar.isVisible.toggle()
         window?.titleVisibility = toolbar.isVisible ? .hidden : .visible
         Prefs.defaults.set(toolbar.isVisible, forKey: "toolbarShown")
         layout()
     }
     @objc func toggleStatus() {
+        if let prior = layoutBeforeFocus {
+            toggleFocus()
+            if prior.status || layoutBeforeFocus != nil { return }
+        }
         statusShown.toggle()
         Prefs.defaults.set(statusShown, forKey: "statusShown")
         layout()
@@ -272,13 +353,14 @@ extension Workspace {
     }
     @objc func stepReadingWidth(_ sender: NSMenuItem) {
         if mode == 3 {
-            let current = background.bounds.width - leftInset - instantInset * 2
+            let current = writingWidth - instantInset * 2
             setInstantWidth(boundedWidth(current + CGFloat(sender.tag)))
         } else {
             preview.stepMeasure(by: sender.tag)
         }
     }
     @objc func resetLayout() {
+        layoutBeforeFocus = nil
         LayoutPreferences.reset()
         splitRatio = LayoutPreferences.split
         outlineWidth = LayoutPreferences.outlineWidth
@@ -291,6 +373,7 @@ extension Workspace {
         setMode(LayoutPreferences.mode)
     }
     static func addLayoutItems(to menu: NSMenu) {
+        menu.command("专注书写", #selector(toggleFocus), "i", [.command, .option])
         menu.command("工具栏", #selector(toggleTools), "t", [.command, .option])
         menu.command("状态栏", #selector(toggleStatus), "/", [.command, .option])
         let widths = menu.sub("正文宽度")

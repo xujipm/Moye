@@ -17,19 +17,28 @@ struct Heading: Equatable {
     }
 }
 
+private struct ManuscriptStructure {
+    let headings: [Heading]
+    let items: [Int]
+    init?(_ value: Any?) {
+        guard let data = value as? [String: Any], let items = data["items"] as? [Int] else { return nil }
+        self.headings = Heading.decode(data["headings"])
+        self.items = items
+    }
+}
+
 // Hidden WKWebViews can throttle callbacks. Reuse the same offline parser on a
 // serial background actor for single-pane editing, without a DOM or a bridge.
 private actor OutlineParser {
     static let shared = OutlineParser()
     private var function: JSValue?
-    func parse(_ source: String) -> [Heading]? {
+    func parse(_ source: String) -> ManuscriptStructure? {
         if function == nil {
             guard let context = JSContext() else { return nil }
             context.evaluateScript(Asset.text("render.min.js"))
-            function = context.objectForKeyedSubscript("moyeOutline")
+            function = context.objectForKeyedSubscript("moyeStructure")
         }
-        guard let result = function?.call(withArguments: [source]), result.isArray else { return nil }
-        return Heading.decode(result.toArray())
+        return ManuscriptStructure(function?.call(withArguments: [source])?.toDictionary())
     }
 }
 enum Asset {
@@ -41,13 +50,41 @@ enum Asset {
     let web: WKWebView
     var folder: URL?
     var onReady: (() -> Void)?
-    var onScroll: ((CGFloat, CGFloat) -> Void)?
+    var onPage: ((ChapterPage, ReadingMark.Pin?) -> Void)?
+    var onRail: ((CGFloat, CGFloat, CGFloat, Int, Bool) -> Void)?
+    func seek(_ ratio: CGFloat) {
+        guard ready else { return }
+        web.callAsyncJavaScript(
+            "window.moyeSeek(ratio)", arguments: ["ratio": ratio],
+            in: nil, in: .page, completionHandler: nil)
+    }
+    func useRails(_ use: Bool) {
+        guard ready else { return }
+        web.callAsyncJavaScript(
+            "window.moyeUseRails(enabled)", arguments: ["enabled": use], in: nil, in: .page, completionHandler: nil)
+    }
+    var trackOutline = false {
+        didSet {
+            guard ready, oldValue != trackOutline else { return }
+            web.callAsyncJavaScript(
+                "window.moyeWatchPage(enabled)", arguments: ["enabled": trackOutline],
+                in: nil, in: .page, completionHandler: nil)
+        }
+    }
     var onJump: ((Int) -> Void)?
     var onTask: ((Int) -> Void)?
     var onTable: ((Int, Int) -> Void)?
     var onCellFrame: ((String, [CGFloat]) -> Void)?
     var onPicture: ((Int, Int) -> Void)?
-    var onHeadings: (([Heading]) -> Void)?
+    var onHeadings: (([Heading], [Int]) -> Void)?
+    var pendingItem = -1 {
+        didSet {
+            guard pendingItem != oldValue, ready, !outlineOnly else { return }
+            web.callAsyncJavaScript(
+                "window.moyePendingItem(line)", arguments: ["line": pendingItem],
+                in: nil, in: .page, completionHandler: nil)
+        }
+    }
     var onError: ((Error) -> Void)?
     private(set) var ready = false
     private(set) var rendering = false
@@ -101,9 +138,17 @@ enum Asset {
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         ready = true
+        refreshPointer()
         web.callAsyncJavaScript(
             "window.moyeMeasure(n)", arguments: ["n": readingWidth], in: nil, in: .page, completionHandler: nil)
         onReady?()
+    }
+    func refreshPointer() {
+        guard ready else { return }
+        web.callAsyncJavaScript(
+            "document.documentElement.style.setProperty('--moye-action',value)",
+            arguments: ["value": InkCursor.enabled ? InkCursor.webBrush : "pointer"], in: nil, in: .page,
+            completionHandler: nil)
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         requested += 1
@@ -133,7 +178,7 @@ enum Asset {
                 guard let self, ticket == self.requested else { return }
                 self.rendering = false
                 if let headings {
-                    self.onHeadings?(headings)
+                    self.onHeadings?(headings.headings, headings.items)
                     after?()
                 } else {
                     self.render(
@@ -145,7 +190,9 @@ enum Asset {
         }
         let fonts = Typography()
         var options: [String: Any] = [
-            "bodyFont": fonts.body, "codeFont": fonts.code, "previewOnly": previewOnly,
+            "bodyFont": fonts.body, "headingFont": fonts.heading, "codeFont": fonts.code,
+            "leading": palette.theme.leading(Prefs.spacing(for: palette.theme)).reader,
+            "inkRail": !PageRail.useNative, "previewOnly": previewOnly, "trackOutline": trackOutline, "pendingItem": pendingItem,
             "folder": folder?.path ?? "", "theme": palette.style, "size": size, "dark": palette.dark, "sync": sync,
             "css": css, "external": external, "reload": reload, "ticket": ticket,
         ]
@@ -159,11 +206,19 @@ enum Asset {
             switch result {
             case .success(let output):
                 self.openingPin = nil
-                self.onHeadings?(Heading.decode(output))
+                if let shape = ManuscriptStructure(output) {
+                    self.onHeadings?(shape.headings, shape.items)
+                }
                 after?()
             case .failure(let error): self.onError?(error)
             }
         }
+    }
+    func setSync(_ enabled: Bool) {
+        guard ready else { return }
+        web.callAsyncJavaScript(
+            "window.moyeSetSync(enabled)", arguments: ["enabled": enabled], in: nil,
+            in: .page, completionHandler: nil)
     }
     func scroll(line: CGFloat, ratio: CGFloat, force: Bool = false) {
         guard ready else { return }
@@ -207,7 +262,10 @@ enum Asset {
                 return
             }
             let value = body["value"]
-            if ["jump", "task", "table", "picture", "tableHover", "tableFrame", "copyCode"].contains(kind),
+            if [
+                "jump", "task", "table", "picture", "tableHover", "tableFrame", "copyCode", "scroll", "pageRange",
+                "rail",
+            ].contains(kind),
                 body["ticket"] as? Int != owner.requested
             {
                 replyHandler(nil, nil)
@@ -224,10 +282,22 @@ enum Asset {
             case "measuring": owner.measuring = value as? Bool ?? false
             case "readingWidth":
                 if let n = value as? Int { owner.setReadingWidth(n, fromWeb: true) }
-            case "scroll":
-                if let pair = value as? [NSNumber], pair.count == 2 {
-                    owner.onScroll?(pair[0].doubleValue, pair[1].doubleValue)
+            case "rail":
+                if let metrics = value as? [NSNumber], metrics.count == 5 {
+                    owner.onRail?(metrics[0].doubleValue, metrics[1].doubleValue, metrics[2].doubleValue,
+                        metrics[3].intValue, metrics[4].boolValue)
                 }
+            case "scroll", "pageRange":
+                // A user scroll includes the sync anchor. A layout-only
+                // measurement must never move the other pane or the caret.
+                let offset = kind == "scroll" ? 2 : 0
+                guard let data = value as? [NSNumber], data.count == offset + 5 else { break }
+                let lo = data[offset].intValue, hi = data[offset + 1].intValue
+                let first = data[offset + 2].intValue, end = data[offset + 3].intValue
+                guard lo >= 0, hi >= lo, first >= 0, end >= first else { break }
+                let page = ChapterPage(lines: lo...hi, titles: first..<end, atEnd: data[offset + 4].boolValue)
+                let pin = offset == 0 ? nil : ReadingMark.Pin(line: data[0].doubleValue, ratio: data[1].doubleValue)
+                owner.onPage?(page, pin)
             case "jump":
                 if let line = value as? Int { owner.onJump?(line) }
             case "tableFrame", "tableHover":

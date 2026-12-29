@@ -1,5 +1,27 @@
 import AppKit
 
+/// A bookmark in the current theme at the edge of the selected native tab. Leave
+/// all clicks, drag targets, the close button and tab overflow to AppKit.
+private final class TabBookmark: NSView {
+    weak var documentWindow: NSWindow?
+    override var intrinsicContentSize: NSSize { NSSize(width: 16, height: 13) }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let documentWindow, documentWindow.tabGroup?.selectedWindow === documentWindow,
+            let workspace = documentWindow.windowController as? Workspace
+        else { return }
+        let slip = NSBezierPath()
+        slip.move(to: NSPoint(x: 1, y: 12))
+        slip.line(to: NSPoint(x: 8, y: 12))
+        slip.line(to: NSPoint(x: 8, y: 1))
+        slip.line(to: NSPoint(x: 4.5, y: 3.6))
+        slip.line(to: NSPoint(x: 1, y: 1))
+        slip.close()
+        workspace.palette.seal.setFill()
+        slip.fill()
+    }
+}
+
 /// A single, quiet title. Keep the real window title and represented URL
 /// intact for macOS tabs, the Window menu, accessibility and file operations.
 final class DocumentCaption: NSView {
@@ -10,15 +32,28 @@ final class DocumentCaption: NSView {
     override var intrinsicContentSize: NSSize { NSSize(width: centered ? 202 : 125, height: 26) }
     override func draw(_ dirtyRect: NSRect) {
         guard let owner else { return }
-        let paper = Prefs.theme == "paper" && Prefs.bodyFont == "auto"
-        let font = owner.writer.typography.prose(paper ? 15 : 13.5, weight: paper ? .regular : .medium)
-        let color = NSColor.labelColor.withAlphaComponent(window?.isMainWindow == true ? 0.76 : 0.63)
+        let colors = owner.palette
+        let paper = colors.theme == .paper && Prefs.bodyFont == "auto"
+        let font = owner.writer.typography.headline(
+            colors.isInk ? 16 : paper ? 15 : 14, weight: paper ? .regular : .medium)
+        let color = colors.title.withAlphaComponent(window?.isMainWindow == true ? 1 : 0.88)
+        var label = bounds.insetBy(dx: 11, dy: 0)
+        let showsStamp = label.width >= 65
+        if showsStamp {
+            label.origin.x += 25
+            label.size.width -= 25
+        }
         let rect = ChromeText.draw(
-            name, in: bounds.insetBy(dx: 11, dy: 0), font: font, color: color,
-            alignment: centered ? .center : .left, kern: 0.45, truncate: .middle)
+            name, in: label, font: font, color: color,
+            alignment: centered ? .center : .left, kern: colors.theme.literary ? 1.0 : 0.4, truncate: .middle)
+        if showsStamp && rect.minX >= 24 {
+            InkArt.stamp(
+                in: NSRect(x: round(rect.minX) - 24, y: bounds.midY - 8.5, width: 17, height: 17),
+                palette: colors)
+        }
         if owner.doc?.isDocumentEdited == true {
             let right = rect.maxX
-            owner.palette.accent.withAlphaComponent(0.7).setFill()
+            colors.seal.setFill()
             NSBezierPath(ovalIn: NSRect(x: round(right) + 5, y: bounds.midY - 2, width: 4, height: 4)).fill()
         }
     }
@@ -35,19 +70,49 @@ final class DocumentCaption: NSView {
 }
 
 extension Workspace {
+    var contentPaper: NSColor {
+        mode == 0 ? palette.editor : palette.preview
+    }
     func applyPageColor() {
-        background.layer?.backgroundColor = (mode >= 2 && Prefs.elegant ? palette.preview : palette.editor).cgColor
+        // One sheet across the window. Only clipped type needs to soften at its edge.
+        let paper = contentPaper
+        background.layer?.backgroundColor = paper.cgColor
+        scroll.backgroundColor = paper
+        writer.backgroundColor = paper
+        sidebar.paper = paper
+        outlineDivider.needsDisplay = true
+        window?.backgroundColor = paper
+        window?.titlebarSeparatorStyle = .none
+        if window?.titlebarAppearsTransparent == false { window?.titlebarAppearsTransparent = true }
     }
     func refreshCaption() {
-        guard let caption else { return }
-        var full = doc?.fileURL?.lastPathComponent ?? doc?.displayName ?? window?.title ?? ""
+        guard let window else { return }
+        var full = doc?.fileURL?.lastPathComponent ?? doc?.displayName ?? window.title
         if full.isEmpty { full = "未命名" }
         let path = full as NSString
         let simple =
             ["md", "markdown", "mdown", "txt"].contains(path.pathExtension.lowercased())
             ? path.deletingPathExtension : full
+        let tooltip = doc?.fileURL?.path ?? full
+        // Keep the native close, unsaved indicator, tab overview and drag behaviour.
+        // The actual window title and the represented URL are left to NSDocument.
+        window.tab.toolTip = tooltip
+        if window.tab.accessoryView == nil {
+            let mark = TabBookmark()
+            mark.documentWindow = window
+            mark.setAccessibilityElement(false)
+            window.tab.accessoryView = mark
+        }
+        window.tab.accessoryView?.needsDisplay = true
+        window.tab.attributedTitle = NSAttributedString(
+            string: simple,
+            attributes: [
+                .font: writer.typography.headline(palette.theme.literary ? 14.5 : 13, weight: .medium),
+                .kern: palette.theme.literary ? 0.7 : 0.18,
+            ])
+        guard let caption else { return }
         caption.name = simple
-        caption.toolTip = doc?.fileURL?.path ?? full
+        caption.toolTip = tooltip
         caption.setAccessibilityElement(true)
         caption.setAccessibilityRole(.staticText)
         caption.setAccessibilityLabel(full)
@@ -60,6 +125,7 @@ extension Workspace {
         applyPageColor()
         window.toolbar?.delegate = nil
         modeControl = nil
+        viewPicker = nil
         caption = nil
         outlineButton = nil
         let bar = NSToolbar(identifier: elegant ? "Moye.Elegant" : "Moye.Quick")
@@ -74,7 +140,7 @@ extension Workspace {
         window.titleVisibility = .hidden
         window.toolbar = bar
         bar.isVisible = wasVisible
-        window.titleVisibility = wasVisible ? .hidden : .visible
+        window.titleVisibility = wasVisible || layoutBeforeFocus != nil ? .hidden : .visible
         refreshCaption()
         refreshStatus()
         layout()
@@ -89,6 +155,7 @@ extension Workspace {
     @objc func moreActions() {
         let menu = NSMenu()
         menu.command("设置…", #selector(ApplicationDelegate.showPreferences(_:)), ",", target: NSApp.delegate)
+        menu.command("专注书写", #selector(toggleFocus), "i", [.command, .option], target: self)
         Self.toolbarModeMenu(menu.sub("工具栏模式"))
         Self.themes(menu.sub("外观与排版"))
         menu.divider()
